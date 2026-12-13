@@ -1,1 +1,81 @@
 package turn;
+
+import std.concurrent.Supervisor as Supervisor;
+import type { Child } from std.concurrent.Supervisor;
+import { Restart, Strategy } from std.concurrent.Supervisor;
+import type { Exit, Process } from std.concurrent.Process;
+import type { Peer, Server, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+import { serveDtls } from quiver.Dtls;
+import { serveTcp } from quiver.Tcp;
+import { serveUdp } from quiver.Udp;
+import std.net.Dtls as Dtls;
+import std.net.Tls as Tls;
+import type { Config as DtlsConfig } from std.net.Dtls;
+import type { Config as TlsConfig } from std.net.Tls;
+import { readText, writeText } from std.io.File;
+import { frameLength, HeaderResult, decodeHeader } from packet.Stun;
+import type { Certificates, Config, Listener } from turn.Config;
+import { loadConfig } from turn.Config;
+
+// Accepts and drops every message until the STUN and TURN handlers are in place.
+let service: Service<HeaderResult, Bytes> = {
+  frame: frameLength, decode: decodeHeader,
+  open: fn(_: Peer, _: Process<Bytes>): Session<HeaderResult, Bytes> {
+    { packet: fn(_: HeaderResult): Action { Action.Continue }, message: fn(_: Bytes): Action { Action.Continue } }
+  },
+};
+
+typedef Secure = {
+  let tls: TlsConfig;
+  let dtls: DtlsConfig;
+};
+
+let _exit = fn(message: Bytes) {
+  writeText("/dev/stderr", message + "\n");
+  System.exit(2);
+};
+
+// Logs that SERVER is listening, then waits for its process to end.
+let _serve<C> = fn(label: Bytes, server: Server<C>): Exit {
+  writeText("/dev/stderr", "jello-turn listening " + label + ":" + Std.string(server.listeningPort) + "\n");
+  server.process.join()
+};
+
+// Serves LISTENER until its server's process ends, which then ends this one.
+let _run = fn(listener: Listener, secure: ?Secure) {
+  let label = (listener.secure ? "secure " : "") + match (listener.transport) { Udp => "udp", Tcp => "tcp" } + " " + listener.host;
+
+  let exit = match (listener.transport) {
+    Udp => listener.secure ? _serve(label, serveDtls(listener.host, listener.port, service, (secure as Secure).dtls)) : _serve(label, serveUdp(listener.host, listener.port, service)),
+    Tcp => listener.secure ? _serve(label, serveTcp(listener.host, listener.port, service, (secure as Secure).tls)) : _serve(label, serveTcp(listener.host, listener.port, service)),
+  };
+  throw "listener " + label + ":" + Std.string(listener.port) + " ended: " + Std.string(exit);
+};
+
+// Config at PATH and, given certificates, the TLS and DTLS configs every secure listener shares.
+let _load = fn(path: Bytes): Tuple<Config, ?Secure> {
+  let config = loadConfig(path);
+
+  let secure: ?Secure = if (let is Certificates as certs = config.certificates) {
+    let cert = readText(certs.cert);
+    let key = readText(certs.key);
+    { tls: Tls.server(cert, key), dtls: Dtls.server(cert, key) }
+  } else { null };
+  (config, secure)
+};
+
+let _start = fn(loaded: Tuple<Config, ?Secure>) {
+  let (config, secure) = loaded;
+  let children = config.listeners.map(fn(listener: Listener): Child {
+    new Child("listener", fn() { _run(listener, secure); }, Restart.Permanent)
+  });
+  let exit = Supervisor.start(Strategy.OneForOne, children, 10, 60000).join();
+  _exit("jello-turn stopped: " + Std.string(exit));
+};
+
+if (System.args.len() != 1) { _exit("usage: turn <config.yaml>"); };
+_start(try { _load(List.head(System.args)) } catch (e) {
+  _exit(e is Bytes ? e as Bytes : Std.string(e));
+  throw e;
+});
