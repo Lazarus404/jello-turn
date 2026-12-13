@@ -1,0 +1,13 @@
+{
+  "name": "jello-turn",
+  "version": "0.1.0",
+  "description": "A TURN server in Jello",
+  "dependencies": {
+    "jello-packet": "0.1.0",
+    "quiver": "0.1.0"
+  },
+  "dev_dependencies": {
+    "degust": "0.1.0"
+  },
+  "package_paths": ["../jello-jdlls", ".."]
+}

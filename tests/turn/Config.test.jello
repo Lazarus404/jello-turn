@@ -1,0 +1,167 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import type { Certificates, Config, Endpoint, Listener, RateLimit } from turn.Config;
+import { Transport, fromEnv, override, parse } from turn.Config;
+
+let certs = "certificates:\n  cert: c.pem\n  key: k.pem\n";
+
+let source = certs
+  + "realm: example.org\n"
+  + "server_ip: 192.0.2.1\n"
+  + "server_ip6: 2001:db8::1\n"
+  + "listeners:\n"
+  + "  - {transport: udp, host: 192.0.2.1, port: 3478}\n"
+  + "  - {transport: tcp, secure: true, host: '2001:db8::1', port: 5349}\n"
+  + "users:\n"
+  + "  - {name: alice, password: secret}\n"
+  + "shared_secret: shared\n"
+  + "access_token_key: token\n"
+  + "server_name: test-turn\n"
+  + "quota: 10\n"
+  + "relay_port_min: 50000\n"
+  + "relay_port_max: 50010\n"
+  + "allocation_lifetime: 120\n"
+  + "permission_lifetime: 121\n"
+  + "channel_lifetime: 122\n"
+  + "rate_limit: {window: 1000, max: 20}\n"
+  + "alternate_server: {host: 192.0.2.2, port: 3478}\n"
+  + "other_ip: 192.0.2.3\n"
+  + "other_port: 3479\n"
+  + "rfc3489_compat: true\n";
+
+let _has = fn(config: Config, transport: Transport, secure: Bool, host: Bytes, port: I32): Bool {
+  config.listeners.first(fn(l: Listener): Bool {
+    l.transport == transport && l.secure == secure && l.host == host && l.port == port
+  }) != null
+};
+
+let _throws = fn(t: Test, text: Bytes, message: Bytes) {
+  T.equal(t, try {
+    parse(text);
+    "parsed"
+  } catch (e) { e as Bytes }, "Config: " + message);
+  null
+};
+
+let testParse = fn(t: Test) {
+  let config = parse(source);
+  T.equal(t, config.realm, "example.org");
+  T.equal(t, (config.serverIp, config.serverIp6), ("192.0.2.1", "2001:db8::1"));
+  T.equal(t, config.listeners.len(), 2);
+  T.isTrue(t, _has(config, Transport.Udp, false, "192.0.2.1", 3478));
+  T.isTrue(t, _has(config, Transport.Tcp, true, "2001:db8::1", 5349));
+  T.equal(t, (config.certificates as Certificates).key, "k.pem");
+  T.equal(t, (config.users[0].name, config.users[0].password), ("alice", "secret"));
+  T.equal(t, (config.sharedSecret, config.accessTokenKey, config.serverName), ("shared", "token", "test-turn"));
+  T.equal(t, config.quota, 10);
+  T.equal(t, (config.relayPortMin, config.relayPortMax), (50000, 50010));
+  T.equal(t, (config.allocationLifetime, config.permissionLifetime, config.channelLifetime), (120, 121, 122));
+  T.equal(t, (config.rateLimit as RateLimit).max, 20);
+  T.equal(t, (config.alternateServer as Endpoint).host, "192.0.2.2");
+  T.equal(t, config.other as Endpoint, { host: "192.0.2.3", port: 3479 });
+  T.isTrue(t, config.rfc3489Compat);
+  null
+};
+
+let testDefaults = fn(t: Test) {
+  let config = parse("{}");
+  T.equal(t, (config.realm, config.serverName, config.quota), ("turn", "jello-turn", 0));
+  T.equal(t, (config.relayPortMin, config.relayPortMax), (49152, 65535));
+  T.equal(t, (config.allocationLifetime, config.permissionLifetime, config.channelLifetime), (600, 300, 600));
+  T.isNull(t, config.certificates);
+  T.isNull(t, config.rateLimit);
+  T.isNull(t, config.alternateServer);
+  T.isNull(t, config.other);
+  T.equal(t, config.rfc3489Compat, false);
+  T.equal(t, parse("").listeners.len(), 4);
+  T.equal(t, parse("# only a comment\n").realm, "turn");
+  T.equal(t, parse("realm:\nrate_limit:\nlisteners:\n"), config);
+  T.equal(t, parse("alternate_server: {host: a.example}\n").alternateServer as Endpoint, { host: "a.example", port: 3478 });
+  null
+};
+
+let testDefaultListeners = fn(t: Test) {
+  let plain = parse("{}");
+  T.equal(t, plain.listeners.len(), 4);
+  T.isNull(t, plain.listeners.first(fn(l: Listener): Bool { l.secure }));
+  let config = parse(certs);
+  T.equal(t, config.listeners.len(), 8);
+  T.isTrue(t, _has(config, Transport.Udp, false, "0.0.0.0", 3478));
+  T.isTrue(t, _has(config, Transport.Tcp, false, "::", 3478));
+  T.isTrue(t, _has(config, Transport.Udp, true, "::", 5349));
+  T.isTrue(t, _has(config, Transport.Tcp, true, "0.0.0.0", 5349));
+  T.isNull(t, config.listeners.first(fn(l: Listener): Bool { l.port == 443 }));
+  null
+};
+
+let testOverrides = fn(t: Test) {
+  let listeners = "listeners:\n"
+    + "  - {transport: udp, host: 0.0.0.0, port: 9999}\n"
+    + "  - {transport: tcp, host: '::', port: 8888}\n"
+    + "  - {transport: udp, secure: true, host: 0.0.0.0, port: 7777}\n"
+    + "  - {transport: tcp, secure: true, host: '::', port: 6666}\n";
+  let config = parse(certs + listeners);
+  let rewritten = override(config, { serverIp: "198.51.100.1", stunPort: 3478, turnsPort: 443, restSecret: "rest" });
+  T.equal(t, rewritten.listeners.map(fn(l: Listener): I32 { l.port }), [3478, 3478, 443, 443]);
+  T.equal(t, rewritten.listeners[1].host, "::");
+  T.equal(t, (rewritten.serverIp, rewritten.sharedSecret), ("198.51.100.1", "rest"));
+  T.equal(t, override(config, { serverIp: null, stunPort: null, turnsPort: null, restSecret: null }), config);
+  let secureOnly = override(config, { serverIp: null, stunPort: null, turnsPort: 443, restSecret: null });
+  T.equal(t, secureOnly.listeners.map(fn(l: Listener): I32 { l.port }), [9999, 8888, 443, 443]);
+  null
+};
+
+let _env = fn(pairs: Array<Tuple<Bytes, Bytes>>): (Bytes) -> Bytes {
+  fn(name: Bytes): Bytes {
+    let found = pairs.first(fn(pair: Tuple<Bytes, Bytes>): Bool { pair.0 == name });
+    found == null ? "" : (found as Tuple<Bytes, Bytes>).1
+  }
+};
+
+let testFromEnv = fn(t: Test) {
+  let none = fromEnv(_env([]));
+  T.isNull(t, none.serverIp);
+  T.isNull(t, none.stunPort);
+  T.isNull(t, none.turnsPort);
+  T.isNull(t, none.restSecret);
+  let all = fromEnv(_env([("XTURN_SERVER_IP", "192.0.2.9"), ("XTURN_STUN_PORT", "3479"), ("XTURN_TURNS_PORT", "443"),
+    ("XTURN_REST_SECRET", "a"), ("XTURN_REST_SHARED_SECRET", "b")]));
+  T.equal(t, (all.serverIp as Bytes, all.stunPort as I32, all.turnsPort as I32, all.restSecret as Bytes), ("192.0.2.9", 3479, 443, "a"));
+  T.equal(t, fromEnv(_env([("XTURN_REST_SHARED_SECRET", "b")])).restSecret as Bytes, "b");
+
+  for (bad in ["abc", "0", "65536", "-1"]) {
+    let message = try {
+      fromEnv(_env([("XTURN_STUN_PORT", bad)]));
+      "parsed"
+    } catch (e) { e as Bytes };
+    T.equal(t, message, "Config: XTURN_STUN_PORT must be 1 through 65535");
+  }
+  null
+};
+
+let testRejects = fn(t: Test) {
+  _throws(t, "listeners:\n  - {transport: tcp, secure: true, host: '::', port: 5349}\n", "a secure listener needs certificates");
+  _throws(t, "listeners:\n  - {transport: sctp, host: '::', port: 1}\n", "listener.transport must be udp or tcp");
+  _throws(t, "listeners:\n  - {transport: udp, port: 1}\n", "listener.host is required");
+  _throws(t, "listeners:\n  - {transport: udp, host: '::'}\n", "listener.port is required");
+  _throws(t, "listeners:\n  - {transport: udp, host: '::', port: 70000}\n", "listener.port must be 1 through 65535");
+  _throws(t, "listeners: []\n", "listeners must not be empty");
+  _throws(t, "listeners: 3\n", "listeners must be a sequence");
+  _throws(t, "listeners: [3]\n", "listener must be a map");
+  _throws(t, "certificates: 3\n", "certificates must be a map");
+  _throws(t, "certificates:\n  cert: c.pem\n", "certificates.key is required");
+  _throws(t, "users:\n  - name: alice\n", "user.password is required");
+  _throws(t, "rate_limit:\n  max: 5\n", "rate_limit.window is required");
+  _throws(t, "alternate_server:\n  port: 3478\n", "alternate_server.host is required");
+  _throws(t, "allocation_lifetime: 0\n", "allocation_lifetime must be 1 through 2147483647");
+  _throws(t, "quota: 99999999999\n", "quota must be 0 through 2147483647");
+  _throws(t, "quota: many\n", "quota must be an integer");
+  _throws(t, "rfc3489_compat: 1\n", "rfc3489_compat must be a boolean");
+  _throws(t, "realm: 5\n", "realm must be a string");
+  _throws(t, "relay_port_min: 60000\nrelay_port_max: 50000\n", "relay_port_min is above relay_port_max");
+  _throws(t, "other_ip: 192.0.2.3\n", "other_ip and other_port go together");
+  _throws(t, "- a\n", "root must be a map");
+  null
+};

@@ -1,0 +1,229 @@
+package turn;
+
+import std.core.Yaml as Yaml;
+import type { Yaml } from std.core.Yaml;
+import { getEnv } from std.io.Env;
+import { readText } from std.io.File;
+
+export enum Transport { Udp; Tcp; }
+
+export typedef Listener = {
+  let transport: Transport;
+  let secure: Bool;
+  let host: Bytes;
+  let port: I32;
+};
+
+export typedef Certificates = {
+  let cert: Bytes;
+  let key: Bytes;
+};
+
+export typedef User = {
+  let name: Bytes;
+  let password: Bytes;
+};
+
+export typedef RateLimit = {
+  let window: I32;
+  let max: I32;
+};
+
+export typedef Endpoint = {
+  let host: Bytes;
+  let port: I32;
+};
+
+// Values that replace the config's; null leaves it. A port rewrites every listener of its kind.
+export typedef Overrides = {
+  let serverIp: ?Bytes;
+  let stunPort: ?I32;
+  let turnsPort: ?I32;
+  let restSecret: ?Bytes;
+};
+
+export typedef Config = {
+  let realm: Bytes;
+  let serverIp: Bytes;
+  let serverIp6: Bytes;
+  let listeners: Array<Listener>;
+  let certificates: ?Certificates;
+  let users: Array<User>;
+  let sharedSecret: Bytes;
+  let accessTokenKey: Bytes;
+  let serverName: Bytes;
+  let quota: I32;
+  let relayPortMin: I32;
+  let relayPortMax: I32;
+  let allocationLifetime: I32;
+  let permissionLifetime: I32;
+  let channelLifetime: I32;
+  let rateLimit: ?RateLimit;
+  let alternateServer: ?Endpoint;
+  let other: ?Endpoint;
+  let rfc3489Compat: Bool;
+};
+
+let _MAX = 2147483647;
+
+// The value at KEY, or null when it is absent or a YAML null.
+let _get = fn(map: Yaml, key: Bytes): ?Yaml {
+  match (Yaml.get(map, key)) { null => null, Null => null, value => value }
+};
+
+// Each reader takes the map, the dotted path of the map's own key ("" at the root), and
+// the key; a null fallback makes the key required, and for a string non-empty.
+let _string = fn(map: Yaml, path: Bytes, key: Bytes, fallback: ?Bytes): Bytes {
+  let text = match (_get(map, key)) {
+    null => fallback ?? "",
+    Str(text) => text,
+    _ => { throw "Config: " + path + key + " must be a string"; },
+  };
+  if (fallback == null && text == "") { throw "Config: " + path + key + " is required"; };
+  text
+};
+
+let _int = fn(map: Yaml, path: Bytes, key: Bytes, fallback: ?I32, min: I32, max: I32): I32 {
+  let number = match (_get(map, key)) {
+    null => {
+      if (let is I32 as value = fallback) { value as I64 } else { throw "Config: " + path + key + " is required"; }
+    },
+    Int(number) => number,
+    _ => { throw "Config: " + path + key + " must be an integer"; },
+  };
+
+  if (number < min as I64 || number > max as I64) {
+    throw "Config: " + path + key + " must be " + Std.string(min) + " through " + Std.string(max);
+  };
+  number as I32
+};
+
+let _port = fn(map: Yaml, path: Bytes, key: Bytes, fallback: ?I32): I32 { _int(map, path, key, fallback, 1, 65535) };
+let _positive = fn(map: Yaml, path: Bytes, key: Bytes, fallback: ?I32): I32 { _int(map, path, key, fallback, 1, _MAX) };
+
+let _bool = fn(map: Yaml, path: Bytes, key: Bytes, fallback: Bool): Bool {
+  match (_get(map, key)) {
+    null => fallback,
+    Bool(on) => on,
+    _ => { throw "Config: " + path + key + " must be a boolean"; },
+  }
+};
+
+let _isMap = fn(value: Yaml, name: Bytes): Yaml {
+  match (value) { Map(_) => value, _ => { throw "Config: " + name + " must be a map"; } }
+};
+
+// The map at KEY built by BUILD, or null when KEY is absent.
+let _section<T> = fn(map: Yaml, key: Bytes, build: (Yaml) -> T): ?T {
+  if (let is Yaml as value = _get(map, key)) { build(_isMap(value, key)) } else { null }
+};
+
+// The maps of the sequence at KEY, each built by BUILD; none when KEY is absent.
+let _list<T> = fn(map: Yaml, key: Bytes, item: Bytes, build: (Yaml) -> T): Array<T> {
+  match (_get(map, key)) {
+    null => [],
+    Seq(items) => items.map(fn(value: Yaml): T { build(_isMap(value, item)) }),
+    _ => { throw "Config: " + key + " must be a sequence"; },
+  }
+};
+
+let _listener = fn(map: Yaml): Listener {
+  let transport = match (_string(map, "listener.", "transport", null)) {
+    "udp" => Transport.Udp,
+    "tcp" => Transport.Tcp,
+    _ => { throw "Config: listener.transport must be udp or tcp"; },
+  };
+  { transport, secure: _bool(map, "listener.", "secure", false),
+    host: _string(map, "listener.", "host", null), port: _port(map, "listener.", "port", null) }
+};
+
+// xturn's defaults: plain on 3478 and, given certificates, secure on 5349, each on every IPv4
+// and IPv6 address.
+let _defaultListeners = fn(secure: Bool): Array<Listener> {
+  let out = Array.new<Listener>(0);
+
+  let add = fn(on: Bool, port: I32) {
+    for (host in ["0.0.0.0", "::"]) {
+      out.push({ transport: Transport.Udp, secure: on, host, port });
+      out.push({ transport: Transport.Tcp, secure: on, host, port });
+    }
+  };
+  add(false, 3478);
+  if (secure) { add(true, 5349); };
+  out
+};
+
+export let parse = fn(text: Bytes): Config {
+  let document = Yaml.parse(text);
+  let root = _isMap(document == Yaml.Null ? Yaml.Map([]) : document, "root");
+  let certificates = _section(root, "certificates", fn(map: Yaml): Certificates {
+    { cert: _string(map, "certificates.", "cert", null), key: _string(map, "certificates.", "key", null) }
+  });
+  let listeners = _get(root, "listeners") == null ? _defaultListeners(certificates != null) : _list(root, "listeners", "listener", _listener);
+  if (listeners.len() == 0) { throw "Config: listeners must not be empty"; };
+
+  if (certificates == null && listeners.first(fn(listener: Listener): Bool { listener.secure }) != null) {
+    throw "Config: a secure listener needs certificates";
+  };
+  let otherIp = _string(root, "", "other_ip", "");
+  let otherPort = _int(root, "", "other_port", 0, 0, 65535);
+  if ((otherIp == "") != (otherPort == 0)) { throw "Config: other_ip and other_port go together"; };
+  let config: Config = {
+    realm: _string(root, "", "realm", "turn"),
+    serverIp: _string(root, "", "server_ip", ""),
+    serverIp6: _string(root, "", "server_ip6", ""),
+    listeners, certificates,
+    users: _list(root, "users", "user", fn(map: Yaml): User {
+      { name: _string(map, "user.", "name", null), password: _string(map, "user.", "password", null) }
+    }),
+    sharedSecret: _string(root, "", "shared_secret", ""),
+    accessTokenKey: _string(root, "", "access_token_key", ""),
+    serverName: _string(root, "", "server_name", "jello-turn"),
+    quota: _int(root, "", "quota", 0, 0, _MAX),
+    relayPortMin: _port(root, "", "relay_port_min", 49152),
+    relayPortMax: _port(root, "", "relay_port_max", 65535),
+    allocationLifetime: _positive(root, "", "allocation_lifetime", 600),
+    permissionLifetime: _positive(root, "", "permission_lifetime", 300),
+    channelLifetime: _positive(root, "", "channel_lifetime", 600),
+    rateLimit: _section(root, "rate_limit", fn(map: Yaml): RateLimit {
+      { window: _positive(map, "rate_limit.", "window", null), max: _positive(map, "rate_limit.", "max", null) }
+    }),
+    alternateServer: _section(root, "alternate_server", fn(map: Yaml): Endpoint {
+      { host: _string(map, "alternate_server.", "host", null), port: _port(map, "alternate_server.", "port", 3478) }
+    }),
+    other: otherIp == "" ? null : { host: otherIp, port: otherPort },
+    rfc3489Compat: _bool(root, "", "rfc3489_compat", false),
+  };
+  if (config.relayPortMin > config.relayPortMax) { throw "Config: relay_port_min is above relay_port_max"; };
+  config
+};
+
+export let override = fn(config: Config, overrides: Overrides): Config {
+  let listeners = config.listeners.map(fn(listener: Listener): Listener {
+    let port = listener.secure ? overrides.turnsPort : overrides.stunPort;
+    port == null ? listener : { ...listener, port: port as I32 }
+  });
+  { ...config, listeners, serverIp: overrides.serverIp ?? config.serverIp, sharedSecret: overrides.restSecret ?? config.sharedSecret }
+};
+
+// xturn's environment variables, read through GET, which gives "" for one that is unset.
+export let fromEnv = fn(get: (Bytes) -> Bytes): Overrides {
+  let text = fn(name: Bytes): ?Bytes { get(name) == "" ? null : get(name) };
+
+  let port = fn(name: Bytes): ?I32 {
+    let value = text(name);
+    if (value == null) { return null; };
+
+    let number = try {
+      let n: I32 = Integer.parse(value as Bytes);
+      n
+    } catch { 0 };
+    if (number < 1 || number > 65535) { throw "Config: " + name + " must be 1 through 65535"; };
+    number
+  };
+  { serverIp: text("XTURN_SERVER_IP"), stunPort: port("XTURN_STUN_PORT"), turnsPort: port("XTURN_TURNS_PORT"),
+    restSecret: text("XTURN_REST_SECRET") ?? text("XTURN_REST_SHARED_SECRET") }
+};
+
+// The config at PATH under xturn's environment variables.
+export let loadConfig = fn(path: Bytes): Config { override(parse(readText(path)), fromEnv(fn(name: Bytes): Bytes { getEnv(name) })) };
