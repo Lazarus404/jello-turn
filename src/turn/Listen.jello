@@ -8,8 +8,11 @@ import { Action } from quiver.Sockets;
 import { serveDtls } from quiver.Dtls;
 import { serveTcp } from quiver.Tcp;
 import { serveUdp } from quiver.Udp;
-import { frameLength, MessageResult, decodeMessage } from packet.Stun;
+import { Class, decodeMessage, frameLength, Message, MessageResult } from packet.Stun;
 import type { Listener } from turn.Config;
+import type { Auth } from turn.Auth;
+import { authenticate } from turn.Auth;
+import std.sys.Date as Date;
 import type { Identity } from turn.Stun;
 import { binding, reply } from turn.Stun;
 
@@ -26,15 +29,28 @@ export typedef Running = {
   let stop: () -> Bool;
 };
 
+/* Refuses a request from PEER whose credentials do not check out, when AUTH is configured.
+ * Binding requests never get here: each has its reply already. */
+let _authenticated = fn(message: Message, auth: ?Auth, peer: Peer): Action {
+  if (message.header.class != Class.Request) { return Action.Continue; };
+
+  if (let is Auth as checker = auth) {
+    if (let Refused(reply) = authenticate(checker, message, peer.ip, Date.now().time / 1000)) { return Action.Reply(reply); };
+  };
+  Action.Continue
+};
+
 // Answers each STUN request on its own and ignores everything else.
-let _service = fn(identity: Identity): Service<MessageResult, Bytes> {
+let _service = fn(identity: Identity, auth: ?Auth): Service<MessageResult, Bytes> {
   {
     frame: frameLength, decode: decodeMessage,
     open: fn(peer: Peer, _: Process<Bytes>): Session<MessageResult, Bytes> {
       let replies = binding(peer, identity);
       {
         packet: fn(packet: MessageResult): Action {
-          match (reply(packet, replies)) { null => Action.Continue, data => Action.Reply(data) }
+          if (let is Bytes as data = reply(packet, replies)) { return Action.Reply(data); };
+
+          match (packet) { Message(message) => _authenticated(message, auth, peer), Malformed => Action.Continue }
         },
         message: fn(_: Bytes): Action { Action.Continue },
       }
@@ -46,9 +62,9 @@ let _running<C> = fn(server: Server<C>): Running {
   { port: server.listeningPort, join: fn(): Exit { server.process.join() }, stop: fn(): Bool { server.stop() } }
 };
 
-// Starts serving LISTENER; a secure one needs SECURE.
-export let listen = fn(listener: Listener, identity: Identity, secure: ?Secure): Running {
-  let service = _service(identity);
+// Starts serving LISTENER; a secure one needs SECURE. Without AUTH no request needs credentials.
+export let listen = fn(listener: Listener, identity: Identity, auth: ?Auth, secure: ?Secure): Running {
+  let service = _service(identity, auth);
   let (host, port) = (listener.host, listener.port);
 
   match (listener.transport) {

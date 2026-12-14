@@ -5,11 +5,11 @@ import std.testing as T;
 import std.net.Ip as Ip;
 import type { Peer } from quiver.Sockets;
 import {
-  Address, Attr, Class, DecodedAttr, decodeMessage, encodeAttribute, encodeMessage, Header, IntegrityKind, Message,
+  Address, Attr, Class, DecodedAttr, decodeMessage, encodeAttribute, encodeMessage, Header, IntegrityKind,
   MessageResult, Method, VerifyResult,
 } from packet.Stun;
 import { Transport } from turn.Config;
-import { exchange, identity, start } from turn.Client;
+import { decoded, exchange, identity, start } from turn.Client;
 import type { Identity } from turn.Stun;
 import { binding, reply } from turn.Stun;
 
@@ -23,10 +23,6 @@ let peer = _at("192.0.2.1", "192.0.2.2");
 let header: Header = { method: Method.Binding, class: Class.Request, length: 0,
   tid: Bytes.fromHex("b7e7a701bc34d686fa87dfae"), rest: "", classicCookie: null };
 let request = encodeMessage(header, [], null) as Bytes;
-
-let _message = fn(raw: ?Bytes): Message {
-  match (decodeMessage(raw as Bytes)) { Message(value) => value, Malformed => { throw "malformed reply"; } }
-};
 
 // The reply to RAW from a server with IDENTITY, which PEER reached.
 let _ask = fn(raw: Bytes, ?at: Peer, ?server: Identity): ?Bytes {
@@ -50,7 +46,7 @@ let _origin = fn(values: Array<DecodedAttr>): ?Address {
 };
 
 let testBinding = fn(t: Test) {
-  let response = _message(_ask(request));
+  let response = decoded(_ask(request));
   T.equal(t, (response.header.method, response.header.class, response.header.tid), (Method.Binding, Class.Success, header.tid));
   let mapped = Address.V4(32853, Bytes.fromHex("c0000201"));
   T.equal(t, _mapped(response.values), mapped);
@@ -62,22 +58,22 @@ let testBinding = fn(t: Test) {
 };
 
 let testPeerAddresses = fn(t: Test) {
-  let v6 = _message(_ask(request, _at("fe80::1", "fe80::2")));
+  let v6 = decoded(_ask(request, _at("fe80::1", "fe80::2")));
   T.equal(t, _mapped(v6.values), Address.V6(32853, Bytes.fromHex("fe800000000000000000000000000001")));
   T.equal(t, _origin(v6.values), Address.V6(3478, Bytes.fromHex("fe800000000000000000000000000002")));
   null
 };
 
 let testWildcardOrigin = fn(t: Test) {
-  T.equal(t, _origin(_message(_ask(request, _at("192.0.2.1", "0.0.0.0"))).values), Address.V4(3478, Bytes.fromHex("c000020a")));
-  T.equal(t, _origin(_message(_ask(request, _at("2001:db8::1", "::"))).values),
+  T.equal(t, _origin(decoded(_ask(request, _at("192.0.2.1", "0.0.0.0"))).values), Address.V4(3478, Bytes.fromHex("c000020a")));
+  T.equal(t, _origin(decoded(_ask(request, _at("2001:db8::1", "::"))).values),
     Address.V6(3478, Bytes.fromHex("20010db8000000000000000000000010")));
-  T.isNull(t, _origin(_message(_ask(request, _at("192.0.2.1", "0.0.0.0"), { ...identity, serverIp: null })).values));
+  T.isNull(t, _origin(decoded(_ask(request, _at("192.0.2.1", "0.0.0.0"), { ...identity, serverIp: null })).values));
   null
 };
 
 let testUnknownRequired = fn(t: Test) {
-  let response = _message(_request(header, [Attr.Unknown(0x1234, "\x00\x00\x00\x00")]));
+  let response = decoded(_request(header, [Attr.Unknown(0x1234, "\x00\x00\x00\x00")]));
   T.equal(t, response.header.class, Class.Error);
   T.isTrue(t, response.values.contains(DecodedAttr.ErrorCode(420, "Unknown Attribute")));
   T.isTrue(t, response.values.contains(DecodedAttr.UnknownAttributes([0x1234])));
@@ -88,16 +84,16 @@ let testUnknownRequired = fn(t: Test) {
 
 let testUnhandledRfc5780 = fn(t: Test) {
   let change = _request(header, [encodeAttribute(DecodedAttr.ChangeRequest(true, true), header.tid)]);
-  T.isTrue(t, _message(change).values.contains(DecodedAttr.UnknownAttributes([0x0003])));
+  T.isTrue(t, decoded(change).values.contains(DecodedAttr.UnknownAttributes([0x0003])));
   let port = _request(header, [Attr.ResponsePort("\x0d\x96\x00\x00"), Attr.Unknown(0x1234, "")]);
-  T.isTrue(t, _message(port).values.contains(DecodedAttr.UnknownAttributes([0x1234, 0x0027])));
+  T.isTrue(t, decoded(port).values.contains(DecodedAttr.UnknownAttributes([0x1234, 0x0027])));
   let twice = _request(header, [Attr.Unknown(0x1234, ""), Attr.Unknown(0x1234, ""), Attr.ResponsePort("\x0d\x96\x00\x00"), Attr.ResponsePort("\x0d\x96\x00\x00")]);
-  T.isTrue(t, _message(twice).values.contains(DecodedAttr.UnknownAttributes([0x1234, 0x0027])));
+  T.isTrue(t, decoded(twice).values.contains(DecodedAttr.UnknownAttributes([0x1234, 0x0027])));
   null
 };
 
 let testUnknownOptional = fn(t: Test) {
-  T.equal(t, _message(_request(header, [Attr.Unknown(0x8055, "\x00\x00\x00\x00")])).header.class, Class.Success);
+  T.equal(t, decoded(_request(header, [Attr.Unknown(0x8055, "\x00\x00\x00\x00")])).header.class, Class.Success);
   null
 };
 
@@ -123,7 +119,7 @@ let testLoopback = fn(t: Test) {
 
     try {
       let (raw, local) = exchange(transport, host, server.port, request);
-      let values = _message(raw).values;
+      let values = decoded(raw).values;
       T.equal(t, match (_mapped(values)) { V4(port, _) => port, V6(port, _) => port, null => -1 }, local);
       T.isTrue(t, _origin(values) != null);
       for (bad in [cookie, forged, indication]) { T.isNull(t, exchange(transport, host, server.port, bad, 100).0); }

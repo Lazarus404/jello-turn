@@ -1,0 +1,217 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.crypto.Hash as Hash;
+import std.sys.Date as Date;
+import type { User } from turn.Config;
+import { Transport } from turn.Config;
+import type { Auth, Credentials } from turn.Auth;
+import { authenticate, nonce, start, validNonce, Verdict } from turn.Auth;
+import { decoded, exchange, identity, start as serve } from turn.Client;
+import {
+  Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, Header, IntegrityKind, longTermKey, Message, Method,
+  userhash,
+} from packet.Stun;
+
+let realm = "example.org";
+let user: User = { name: "alice", password: "secret" };
+let auth = start(realm, [user, { name: "bob", password: "builder" }], "shared", identity);
+let ip = Bytes.fromHex("c0000201");
+let now: I64 = 1700000000;
+let header: Header = { method: Method.Allocate, class: Class.Request, length: 0,
+  tid: Bytes.fromHex("b7e7a701bc34d686fa87dfae"), rest: "", classicCookie: null };
+
+let md5 = longTermKey("alice", realm, "secret") as Bytes;
+let sha256 = longTermKey("alice", realm, "secret", true) as Bytes;
+let alice: Credentials = { username: "alice", key: md5 };
+let algorithms = encodeAttribute(DecodedAttr.PasswordAlgorithms([(1, ""), (2, "")]), "");
+let withMd5 = encodeAttribute(DecodedAttr.PasswordAlgorithm(1, ""), "");
+let withSha256 = encodeAttribute(DecodedAttr.PasswordAlgorithm(2, ""), "");
+
+/* A request with ATTRS, signed with KEY when one is given, using MESSAGE-INTEGRITY-SHA256
+ * when SHA256. */
+let _request = fn(attrs: Array<Attr>, ?key: Bytes, ?sha256: Bool): Message {
+  decoded(encodeMessage(header, attrs, key, sha256 ?? false))
+};
+
+// WHO (a USERNAME or USERHASH), REALM and a fresh NONCE from SERVER, then MORE.
+let _as = fn(who: Attr, ?more: Array<Attr>, ?server: Auth): Array<Attr> {
+  [who, Attr.Realm(realm), Attr.Nonce(nonce(server ?? auth, ip, now))].appendFrom(more ?? [], 0)
+};
+
+let _alice = fn(?more: Array<Attr>): Array<Attr> { _as(Attr.Username("alice"), more) };
+
+let _check = fn(request: Message, ?stored: Credentials): Verdict { authenticate(auth, request, ip, now, stored) };
+
+// The refusal's error response.
+let _refusal = fn(verdict: Verdict): Message {
+  match (verdict) { Refused(reply) => decoded(reply), Allowed(_, _) => { throw "allowed"; } }
+};
+
+let _code = fn(verdict: Verdict): I32 {
+  match (_refusal(verdict).first(fn(value: DecodedAttr): Bool { if (let ErrorCode(_, _) = value) { true } else { false } })) {
+    ErrorCode(code, _) => code,
+    _ => -1,
+  }
+};
+
+let _nonceOf = fn(message: Message): Bytes {
+  match (message.attrs.first(fn(attr: Attr): Bool { if (let Nonce(_) = attr) { true } else { false } })) {
+    Nonce(value) => value,
+    _ => { throw "no nonce"; },
+  }
+};
+
+let testNonce = fn(t: Test) {
+  let value = nonce(auth, ip, now);
+  // The cookie's flags are Base64 of 0xc00000: PASSWORD-ALGORITHMS and USERHASH.
+  T.equal(t, Bytes.slice(value, 0, 13), "obMatJos2wAAA");
+  T.equal(t, Bytes.fromBase64("wAAA"), Bytes.fromHex("c00000"));
+  T.isTrue(t, validNonce(auth, ip, value, now));
+  T.isTrue(t, validNonce(auth, ip, value, now + 3600));
+  T.equal(t, validNonce(auth, ip, value, now + 3601), false);
+  T.equal(t, validNonce(auth, Bytes.fromHex("c0000202"), value, now), false);
+  T.equal(t, validNonce(start(realm, [user], "", identity), ip, value, now), false);
+  T.equal(t, validNonce(auth, ip, value + "x", now), false);
+  let last = Bytes.slice(value, value.len() - 1, 1);
+  T.equal(t, validNonce(auth, ip, Bytes.slice(value, 0, value.len() - 1) + (last == "0" ? "1" : "0"), now), false);
+  null
+};
+
+let testChallenge = fn(t: Test) {
+  let challenge = _check(_request([]));
+  let reply = _refusal(challenge);
+  T.equal(t, reply.header.class, Class.Error);
+  T.equal(t, _code(challenge), 401);
+  T.isTrue(t, validNonce(auth, ip, _nonceOf(reply), now));
+  T.isTrue(t, reply.attrs.contains(Attr.Realm(realm)));
+  T.isTrue(t, reply.attrs.contains(algorithms));
+  T.isTrue(t, reply.attrs.contains(Attr.Software(identity.software)));
+  let carried = reply.attrs.filter(fn(attr: Attr): Bool {
+    match (attr) { Username(_) => true, Userhash(_) => true, MessageIntegrity(_) => true, MessageIntegritySha256(_) => true, _ => false }
+  });
+  T.equal(t, carried.len(), 0);
+  // An unsigned request is challenged however complete its credentials are.
+  T.equal(t, _code(_check(_request(_alice()))), 401);
+  null
+};
+
+let testBadRequest = fn(t: Test) {
+  let fresh = nonce(auth, ip, now);
+  let missing = _check(_request([Attr.Realm(realm), Attr.Nonce(fresh)], md5));
+  T.equal(t, _code(missing), 400);
+  // A 400 does not challenge.
+  T.equal(t, _refusal(missing).attrs.contains(Attr.Realm(realm)), false);
+  T.equal(t, _code(_check(_request([Attr.Username("alice"), Attr.Nonce(fresh)], md5))), 400);
+  T.equal(t, _code(_check(_request([Attr.Username("alice"), Attr.Realm(realm)], md5))), 400);
+  T.equal(t, _code(_check(_request([Attr.Username("alice"), Attr.Realm(realm), Attr.Nonce("")], md5))), 400);
+  let hash = userhash("alice", realm) as Bytes;
+  T.equal(t, _code(_check(_request([Attr.Userhash(hash), Attr.Realm(realm)], md5))), 400);
+  T.equal(t, _code(_check(_request([Attr.Userhash(hash), Attr.Nonce(fresh)], md5))), 400);
+  null
+};
+
+let testEcho = fn(t: Test) {
+  let changed = encodeAttribute(DecodedAttr.PasswordAlgorithms([(1, "")]), "");
+  let unknown = encodeAttribute(DecodedAttr.PasswordAlgorithm(3, ""), "");
+  T.equal(t, _code(_check(_request(_alice([changed, withSha256]), sha256))), 400);
+  T.equal(t, _code(_check(_request(_alice([algorithms]), md5))), 400);
+  T.equal(t, _code(_check(_request(_alice([withSha256]), sha256))), 400);
+  T.equal(t, _code(_check(_request(_alice([algorithms, unknown]), md5))), 400);
+  // The check comes before the nonce's: a stale nonce with a changed list is still a 400.
+  T.equal(t, _code(authenticate(auth, _request(_alice([changed, withSha256]), sha256), ip, now + 4000)), 400);
+  null
+};
+
+let testStale = fn(t: Test) {
+  let expired = authenticate(auth, _request(_alice(), md5), ip, now + 3601);
+  T.equal(t, _code(expired), 438);
+  T.isTrue(t, validNonce(auth, ip, _nonceOf(_refusal(expired)), now + 3601));
+  T.isTrue(t, _refusal(expired).attrs.contains(algorithms));
+  let forged = [Attr.Username("alice"), Attr.Realm(realm), Attr.Nonce("obMatJos2wAAAforged")];
+  T.equal(t, _code(_check(_request(forged, md5))), 438);
+  T.equal(t, _code(authenticate(auth, _request(_alice(), md5), Bytes.fromHex("c0000202"), now)), 438);
+  null
+};
+
+let testLongTerm = fn(t: Test) {
+  T.equal(t, _check(_request(_alice(), md5)), Verdict.Allowed(alice, IntegrityKind.Sha1));
+  T.equal(t, _check(_request(_alice([algorithms, withMd5]), md5)), Verdict.Allowed(alice, IntegrityKind.Sha1));
+  T.equal(t, _check(_request(_alice(), md5, true)), Verdict.Allowed(alice, IntegrityKind.Sha256));
+  T.equal(t, _check(_request(_alice([algorithms, withSha256]), sha256, true)),
+    Verdict.Allowed({ username: "alice", key: sha256 }, IntegrityKind.Sha256));
+  // A SHA-256 key without PASSWORD-ALGORITHM, and a wrong password, do not check out.
+  T.equal(t, _code(_check(_request(_alice(), sha256, true))), 401);
+  let wrong = _check(_request(_alice([algorithms, withSha256]), longTermKey("alice", realm, "wrong", true), true));
+  T.equal(t, _code(wrong), 401);
+  T.isTrue(t, _refusal(wrong).attrs.contains(Attr.Realm(realm)));
+  T.equal(t, _code(_check(_request(_as(Attr.Username("nobody")), longTermKey("nobody", realm, "secret")))), 401);
+  null
+};
+
+let testUserhash = fn(t: Test) {
+  let hashed = Attr.Userhash(userhash("alice", realm) as Bytes);
+  T.equal(t, _check(_request(_as(hashed), md5)), Verdict.Allowed(alice, IntegrityKind.Sha1));
+  T.equal(t, _check(_request(_as(hashed, [algorithms, withSha256]), sha256, true)),
+    Verdict.Allowed({ username: "alice", key: sha256 }, IntegrityKind.Sha256));
+  let unknown = Attr.Userhash(userhash("nobody", realm) as Bytes);
+  T.equal(t, _code(_check(_request(_as(unknown), longTermKey("nobody", realm, "wrong")))), 401);
+  null
+};
+
+// A request from NAME with PASSWORD to SERVER.
+let _login = fn(name: Bytes, password: Bytes, ?server: Auth): Verdict {
+  let using = server ?? auth;
+  authenticate(using, _request(_as(Attr.Username(name), null, using), longTermKey(name, realm, password)), ip, now)
+};
+
+// TURN REST: "<expiry>:<id>" with Base64(HMAC-SHA1(secret, username)) as the password.
+let _rest = fn(name: Bytes, secret: Bytes = "shared", ?server: Auth): Verdict {
+  _login(name, Hash.hmac("sha1", secret, name).toBase64(), server)
+};
+
+let testRest = fn(t: Test) {
+  let name = "1700000100:carol";
+  let key = longTermKey(name, realm, Hash.hmac("sha1", "shared", name).toBase64()) as Bytes;
+  T.equal(t, _rest(name), Verdict.Allowed({ username: name, key }, IntegrityKind.Sha1));
+  T.equal(t, _code(_rest("1700000000:carol")), 401);
+  T.equal(t, _code(_rest(name, "other")), 401);
+  // Without a shared secret, and when the expiry is not a number, the name is a user's.
+  T.equal(t, _code(_rest("not-a-timestamp:user")), 401);
+  T.equal(t, _code(_rest(name, "", start(realm, [user], "", identity))), 401);
+  let dave = "1700000100:dave";
+  let daveKey = longTermKey(dave, realm, "pw") as Bytes;
+  let users = start(realm, [{ name: dave, password: "pw" }], "", identity);
+  T.equal(t, _login(dave, "pw", users), Verdict.Allowed({ username: dave, key: daveKey }, IntegrityKind.Sha1));
+  null
+};
+
+let testStored = fn(t: Test) {
+  T.equal(t, _check(_request(_alice(), md5), alice), Verdict.Allowed(alice, IntegrityKind.Sha1));
+  let bob = longTermKey("bob", realm, "builder");
+  T.equal(t, _code(_check(_request(_as(Attr.Username("bob")), bob), alice)), 441);
+  T.equal(t, _code(_check(_request(_as(Attr.Userhash(userhash("bob", realm) as Bytes)), bob), alice)), 441);
+  // The stored key, not the one alice's password gives now, checks the request.
+  T.equal(t, _code(_check(_request(_alice(), md5), { username: "alice", key: sha256 })), 401);
+  null
+};
+
+let testLoopback = fn(t: Test) {
+  let request = encodeMessage(header, [], null) as Bytes;
+  let stale = encodeMessage(header, [Attr.Username("alice"), Attr.Realm(realm), Attr.Nonce("obMatJos2wAAAstale")], md5) as Bytes;
+
+  for (transport in [Transport.Udp, Transport.Tcp]) {
+    let server = serve(transport, "127.0.0.1", auth);
+    let challenge = decoded(exchange(transport, "127.0.0.1", server.port, request).0);
+    T.equal(t, challenge.header.class, Class.Error);
+    let issued = _nonceOf(challenge);
+    let clock = Date.now().time / 1000;
+    T.isTrue(t, validNonce(auth, Bytes.fromHex("7f000001"), issued, clock));
+    T.equal(t, validNonce(auth, Bytes.fromHex("7f000001"), issued, clock + 3602), false);
+    let refused = decoded(exchange(transport, "127.0.0.1", server.port, stale).0);
+    T.isTrue(t, refused.values.contains(DecodedAttr.ErrorCode(438, "Stale Nonce")));
+    server.stop();
+  }
+  null
+};

@@ -160,6 +160,7 @@ let testRejects = fn(t: Test) {
   _throws(t, "certificates: 3\n", "certificates must be a map");
   _throws(t, "certificates:\n  cert: c.pem\n", "certificates.key is required");
   _throws(t, "users:\n  - name: alice\n", "user.password is required");
+  _throws(t, "users:\n  - {name: alice, password: a}\n  - {name: alice, password: b}\n", "user alice is listed twice");
   _throws(t, "rate_limit:\n  max: 5\n", "rate_limit.window is required");
   _throws(t, "alternate_server:\n  port: 3478\n", "alternate_server.host is required");
   _throws(t, "alternate_server: {host: turn2.example}\n", "alternate_server.host must be an IP address");

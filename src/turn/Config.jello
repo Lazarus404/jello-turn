@@ -219,6 +219,11 @@ export let parse = fn(text: Bytes): Config {
   };
 
   if (config.relayPortMin > config.relayPortMax) { throw "Config: relay_port_min is above relay_port_max"; };
+  let names = config.users.map(fn(user: User): Bytes { user.name });
+
+  for (name in names) {
+    if (names.filter(fn(other: Bytes): Bool { other == name }).len() > 1) { throw "Config: user " + name + " is listed twice"; };
+  }
   config
 };
 
