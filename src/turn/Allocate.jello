@@ -1,0 +1,129 @@
+package turn;
+
+import std.net.Ip as Ip;
+import std.net.Udp as Udp;
+import type { Socket } from std.net.Udp;
+import std.concurrent.Process as Process;
+import type { Inbox, Process } from std.concurrent.Process;
+import type { Credentials } from turn.Auth;
+import type { Config, Endpoint } from turn.Config;
+import type { Peer } from quiver.Sockets;
+import type { Registry } from turn.Registry;
+import { claim, release } from turn.Registry;
+import type { Identity } from turn.Stun;
+import { failure } from turn.Stun;
+import {
+  Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, IntegrityKind, Message, Method,
+} from packet.Stun;
+
+// One allocation owns its relay socket until Refresh 0 tears it down.
+export typedef Allocation = {
+  let socket: Socket;
+  let credentials: Credentials;
+  let relay: Address;
+  let lifetime: I32;
+  let allocateTid: Bytes;
+  let allocateReply: Bytes;
+  let registry: Registry;
+  let expiry: ?Bytes;
+  let expiryId: I32;
+};
+
+export enum Result { Reply(data: Bytes, allocation: ?Allocation); Continue(allocation: ?Allocation); }
+
+let _lifetime = fn(message: Message, fallback: I32): I32 {
+  match (message.values.first(fn(value: DecodedAttr): Bool { if (let Lifetime(_) = value) { true } else { false } })) {
+    Lifetime(value) => value > 600 ? 600 : value as I32,
+    _ => fallback > 600 ? 600 : fallback,
+  }
+};
+
+let _transport = fn(message: Message): ?I32 {
+  match (message.values.first(fn(value: DecodedAttr): Bool { if (let RequestedTransport(_) = value) { true } else { false } })) {
+    RequestedTransport(value) => value,
+    _ => null,
+  }
+};
+
+let _reply = fn(message: Message, attrs: Array<Attr>, credentials: Credentials, integrity: IntegrityKind): Bytes {
+  encodeMessage({ ...message.header, class: Class.Success, length: 0, rest: "" }, attrs, credentials.key,
+    integrity == IntegrityKind.Sha256) as Bytes
+};
+
+let _failure = fn(message: Message, code: I32, reason: Bytes, identity: Identity): Result {
+  Result.Reply(failure(message, code, reason, [], Attr.Software(identity.software)), null)
+};
+
+// The session owns this process, so closing a session also cancels its allocation timer.
+let _expires = fn(tid: Bytes, id: I32, lifetime: I32, ?session: Process<Bytes>): ?Bytes {
+  if (session == null) { return null; };
+  let marker = "\x00turn-expiry" + tid + Std.string(id);
+  let owner = session as Process<Bytes>;
+  Process.spawn<I32>(fn(_: Inbox<I32>) {
+    Process.sleep(lifetime * 1000);
+    owner.send(marker);
+  });
+  marker
+};
+
+let _relay = fn(config: Config, peer: Peer): Tuple<Socket, Address> {
+  let host = match (config.serverIp) { null => "0.0.0.0", ip => Ip.format(ip) };
+  let advertised = config.serverIp ?? peer.localIp;
+  let port = config.relayPortMin;
+
+  while (port <= config.relayPortMax) {
+    let socket = try { Udp.bind(host, port) } catch (_) { null };
+    if (socket != null) { return (socket as Socket, Address.V4((socket as Socket).port(), advertised)); }
+    port++;
+  }
+  throw "capacity";
+};
+
+// Allocate, including an idempotent retransmit; D7 adds TCP allocations.
+export let allocate = fn(message: Message, peer: Peer, config: Config, identity: Identity, registry: Registry, credentials: Credentials,
+  integrity: IntegrityKind, ?current: Allocation, ?session: Process<Bytes>): Result {
+  if (let is Endpoint as alternate = config.alternateServer) {
+    let ip = Ip.parse(alternate.host) as Bytes;
+    let address: Address = ip.len() == 4 ? Address.V4(alternate.port, ip) : Address.V6(alternate.port, ip);
+    return Result.Reply(failure(message, 300, "Try Alternate", [encodeAttribute(DecodedAttr.AlternateServer(address), "")], Attr.Software(identity.software)), current);
+  };
+  let transport = _transport(message);
+  if (transport == null) { return _failure(message, 400, "Bad Request", identity); };
+  if (transport != 17) { return _failure(message, 442, "Unsupported Transport Protocol", identity); };
+
+  if (let is Allocation as existing = current) {
+    return existing.allocateTid == message.header.tid ? Result.Reply(existing.allocateReply, existing) : _failure(message, 437, "Allocation Mismatch", identity);
+  };
+  if (!claim(registry, credentials.username)) { return _failure(message, 486, "Allocation Quota Reached", identity); };
+  let lifetime = _lifetime(message, config.allocationLifetime);
+  let opened = try { _relay(config, peer) } catch (_) {
+    release(registry, credentials.username);
+    return _failure(message, 508, "Insufficient Capacity", identity);
+  };
+  let attrs = [encodeAttribute(DecodedAttr.XorRelayedAddress(opened.1), message.header.tid),
+    encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), message.header.tid), Attr.Software(identity.software)];
+  let response = _reply(message, attrs, credentials, integrity);
+  Result.Reply(response, { socket: opened.0, credentials, relay: opened.1, lifetime,
+    allocateTid: message.header.tid, allocateReply: response, registry, expiryId: 1,
+    expiry: _expires(message.header.tid, 1, lifetime, session) })
+};
+
+// Refresh changes the one allocation's lifetime, or destroys it at zero.
+export let refresh = fn(message: Message, config: Config, identity: Identity, credentials: Credentials,
+  integrity: IntegrityKind, ?current: Allocation, ?session: Process<Bytes>): Result {
+  if (current == null) { return _failure(message, 437, "Allocation Mismatch", identity); };
+  let allocation = current as Allocation;
+  let lifetime = _lifetime(message, config.allocationLifetime);
+  let response = _reply(message, [encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), message.header.tid),
+    Attr.Software(identity.software)], credentials, integrity);
+
+  if (lifetime == 0) {
+    allocation.socket.close();
+    release(allocation.registry, allocation.credentials.username);
+    return Result.Reply(response, null);
+  };
+  allocation.lifetime = lifetime;
+  allocation.expiryId++;
+  allocation.expiry = _expires(message.header.tid, allocation.expiryId, lifetime, session);
+  Result.Reply(response, allocation)
+};

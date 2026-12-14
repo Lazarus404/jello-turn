@@ -8,13 +8,17 @@ import { Action } from quiver.Sockets;
 import { serveDtls } from quiver.Dtls;
 import { serveTcp } from quiver.Tcp;
 import { serveUdp } from quiver.Udp;
-import { Class, decodeMessage, frameLength, Message, MessageResult } from packet.Stun;
-import type { Listener } from turn.Config;
+import { Class, decodeMessage, frameLength, Message, MessageResult, Method } from packet.Stun;
+import type { Config, Listener } from turn.Config;
 import type { Auth } from turn.Auth;
-import { authenticate } from turn.Auth;
+import { authenticate, Verdict } from turn.Auth;
 import std.sys.Date as Date;
 import type { Identity } from turn.Stun;
 import { binding, reply } from turn.Stun;
+import type { Allocation } from turn.Allocate;
+import { allocate, refresh, Result } from turn.Allocate;
+import type { Registry } from turn.Registry;
+import { release } from turn.Registry;
 
 // The TLS and DTLS configs every secure listener shares.
 export typedef Secure = {
@@ -31,28 +35,60 @@ export typedef Running = {
 
 /* Refuses a request from PEER whose credentials do not check out, when AUTH is configured.
  * Binding requests never get here: each has its reply already. */
-let _authenticated = fn(message: Message, auth: ?Auth, peer: Peer): Action {
-  if (message.header.class != Class.Request) { return Action.Continue; };
+let _authenticated = fn(message: Message, auth: ?Auth, peer: Peer, config: Config, identity: Identity, registry: Registry,
+  allocation: ?Allocation, session: Process<Bytes>): Result {
+  if (message.header.class != Class.Request) { return Result.Continue(allocation); };
+  let stored = match (allocation) { null => null, current => current.credentials };
 
   if (let is Auth as checker = auth) {
-    if (let Refused(reply) = authenticate(checker, message, peer.ip, Date.now().time / 1000)) { return Action.Reply(reply); };
+    return match (authenticate(checker, message, peer.ip, Date.now().time / 1000,
+      message.header.method == Method.Refresh ? stored : null)) {
+      Refused(reply) => Result.Reply(reply, allocation),
+      Allowed(credentials, integrity) => match (message.header.method) {
+        Allocate => allocate(message, peer, config, identity, registry, credentials, integrity, allocation, session),
+        Refresh => refresh(message, config, identity, credentials, integrity, allocation, session),
+        _ => Result.Continue(allocation),
+      },
+    }
   };
-  Action.Continue
+  Result.Continue(allocation)
 };
 
 // Answers each STUN request on its own and ignores everything else.
-let _service = fn(identity: Identity, auth: ?Auth): Service<MessageResult, Bytes> {
+let _service = fn(config: Config, identity: Identity, auth: ?Auth, registry: Registry): Service<MessageResult, Bytes> {
   {
     frame: frameLength, decode: decodeMessage,
-    open: fn(peer: Peer, _: Process<Bytes>): Session<MessageResult, Bytes> {
+    open: fn(peer: Peer, session: Process<Bytes>): Session<MessageResult, Bytes> {
       let replies = binding(peer, identity);
+      let allocation: ?Allocation = null;
       {
         packet: fn(packet: MessageResult): Action {
           if (let is Bytes as data = reply(packet, replies)) { return Action.Reply(data); };
 
-          match (packet) { Message(message) => _authenticated(message, auth, peer), Malformed => Action.Continue }
+          match (packet) {
+            Message(message) => match (_authenticated(message, auth, peer, config, identity, registry, allocation, session)) {
+              Reply(data, next) => {
+                allocation = next;
+                Action.Reply(data)
+              },
+              Continue(next) => {
+                allocation = next;
+                Action.Continue
+              },
+            },
+            Malformed => Action.Continue,
+          }
         },
-        message: fn(_: Bytes): Action { Action.Continue },
+        message: fn(value: Bytes): Action {
+          if (let is Allocation as current = allocation) {
+            if (current.expiry == value) {
+              current.socket.close();
+              release(current.registry, current.credentials.username);
+              allocation = null;
+            };
+          };
+          Action.Continue
+        },
       }
     },
   }
@@ -63,8 +99,8 @@ let _running<C> = fn(server: Server<C>): Running {
 };
 
 // Starts serving LISTENER; a secure one needs SECURE. Without AUTH no request needs credentials.
-export let listen = fn(listener: Listener, identity: Identity, auth: ?Auth, secure: ?Secure): Running {
-  let service = _service(identity, auth);
+export let listen = fn(listener: Listener, config: Config, identity: Identity, auth: ?Auth, registry: Registry, secure: ?Secure): Running {
+  let service = _service(config, identity, auth, registry);
   let (host, port) = (listener.host, listener.port);
 
   match (listener.transport) {

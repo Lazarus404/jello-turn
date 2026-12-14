@@ -13,6 +13,8 @@ import { listen } from turn.Listen;
 import type { Identity } from turn.Stun;
 import type { Auth } from turn.Auth;
 import { start } from turn.Auth;
+import type { Registry } from turn.Registry;
+import { start as startRegistry } from turn.Registry;
 
 let _exit = fn(message: Bytes) {
   writeText("/dev/stderr", message + "\n");
@@ -20,9 +22,9 @@ let _exit = fn(message: Bytes) {
 };
 
 // Serves LISTENER until its server's process ends, which then ends this one.
-let _run = fn(listener: Listener, identity: Identity, auth: ?Auth, secure: ?Secure) {
+let _run = fn(listener: Listener, config: Config, identity: Identity, auth: ?Auth, registry: Registry, secure: ?Secure) {
   let kind = match (listener.transport) { Udp => "udp", Tcp => "tcp" };
-  let running = listen(listener, identity, auth, secure);
+  let running = listen(listener, config, identity, auth, registry, secure);
   let label = `${listener.secure ? "secure " : ""}${kind} ${listener.host}:${running.port}`;
   writeText("/dev/stderr", `jello-turn listening ${label}\n`);
   throw `listener ${label} ended: ${running.join()}`;
@@ -41,8 +43,9 @@ let _start = fn(config: Config, secure: ?Secure) {
   let identity: Identity = { software: config.serverName, serverIp: config.serverIp, serverIp6: config.serverIp6 };
   let open = config.users.len() == 0 && config.sharedSecret == "";
   let auth = open ? null : start(config.realm, config.users, config.sharedSecret, identity);
+  let registry = startRegistry(config.quota);
   let children = config.listeners.map(fn(listener: Listener): Child {
-    new Child("listener", fn() { _run(listener, identity, auth, secure); }, Restart.Permanent)
+    new Child("listener", fn() { _run(listener, config, identity, auth, registry, secure); }, Restart.Permanent)
   });
   _exit(`jello-turn stopped: ${Supervisor.start(Strategy.OneForOne, children, 10, 60000).join()}`);
 };

@@ -1,0 +1,40 @@
+package turn;
+
+import std.concurrent.Process as Process;
+import type { Inbox, Process, Reply } from std.concurrent.Process;
+import type { HashMap } from std.core.HashMap;
+import { HashMap } from std.core.HashMap;
+
+enum Request { Claim(username: Bytes, reply: Reply<Bool>); Release(username: Bytes); }
+
+// The cold-path server-wide state: allocations held by each username.
+export typedef Registry = { let process: Process<Request>; };
+
+export let start = fn(quota: I32): Registry {
+  {
+    process: Process.spawn<Request>(fn(inbox: Inbox<Request>) {
+      let counts = new HashMap<Bytes, I32>();
+
+      while (true) {
+        match (inbox.receive()) {
+          Claim(username, reply) => {
+            let count = counts.get(username) ?? 0;
+            let allowed = quota == 0 || count < quota;
+            if (allowed) { counts.set(username, count + 1); };
+            reply.send(allowed);
+          },
+          Release(username) => {
+            let count = counts.get(username) ?? 0;
+            if (count <= 1) { counts.remove(username); } else { counts.set(username, count - 1); };
+          },
+        }
+      }
+    }),
+  }
+};
+
+export let claim = fn(registry: Registry, username: Bytes): Bool {
+  Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username, reply) })
+};
+
+export let release = fn(registry: Registry, username: Bytes) { registry.process.send(Request.Release(username)); };

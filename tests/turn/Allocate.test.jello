@@ -1,0 +1,130 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import { parse } from turn.Config;
+import type { Credentials } from turn.Auth;
+import type { Identity } from turn.Stun;
+import type { Allocation } from turn.Allocate;
+import { allocate, refresh, Result } from turn.Allocate;
+import { start } from turn.Registry;
+import {
+  Attr, Class, DecodedAttr, decodeMessage, encodeAttribute, encodeMessage, Header, IntegrityKind, Message, Method,
+  VerifyResult,
+} from packet.Stun;
+import type { Peer } from quiver.Sockets;
+
+let _message = fn(raw: Bytes): Message {
+  match (decodeMessage(raw)) { Message(value) => value, Malformed => { throw "malformed"; } }
+};
+let _request = fn(header: Header, attrs: Array<Attr>): Message { _message(encodeMessage(header, attrs, null) as Bytes) };
+
+let _code = fn(message: Message): I32 {
+  match (message.values.first(fn(value: DecodedAttr): Bool { if (let ErrorCode(_, _) = value) { true } else { false } })) {
+    ErrorCode(code, _) => code,
+    _ => -1,
+  }
+};
+
+let _lifetime = fn(message: Message): I64 {
+  match (message.values.first(fn(value: DecodedAttr): Bool { if (let Lifetime(_) = value) { true } else { false } })) {
+    Lifetime(value) => value,
+    _ => -1,
+  }
+};
+
+let testAllocateAndRefresh = fn(t: Test) {
+  let config = parse("server_ip: 127.0.0.1\nrelay_port_min: 51000\nrelay_port_max: 51001\nallocation_lifetime: 600\n");
+  let identity: Identity = { software: "test-turn", serverIp: Bytes.fromHex("7f000001"), serverIp6: null };
+  let peer: Peer = { ip: Bytes.fromHex("7f000001"), port: 50000, localIp: Bytes.fromHex("7f000001"), localPort: 3478 };
+  let credentials: Credentials = { username: "alice", key: "key" };
+  let header: Header = { method: Method.Allocate, class: Class.Request, length: 0,
+    tid: Bytes.fromHex("b7e7a701bc34d686fa87dfae"), rest: "", classicCookie: null };
+  let attrs = [encodeAttribute(DecodedAttr.RequestedTransport(17), header.tid),
+    encodeAttribute(DecodedAttr.Lifetime(1000), header.tid)];
+  let request = _request(header, attrs);
+  let allocated = allocate(request, peer, config, identity, start(0), credentials, IntegrityKind.Sha1, null, null);
+
+  let allocation = match (allocated) {
+    Reply(data, next) => {
+      let response = _message(data);
+      T.equal(t, response.header.class, Class.Success);
+      T.equal(t, _lifetime(response), 600);
+      T.equal(t, response.verify("key"), VerifyResult.Verified(IntegrityKind.Sha1, true));
+      next as Allocation
+    }, _ => { throw "allocate"; }
+  };
+  let replay = allocate(request, peer, config, identity, allocation.registry, credentials, IntegrityKind.Sha1, allocation, null);
+
+  match (replay) {
+    Reply(data, same) => {
+      T.equal(t, data, allocation.allocateReply);
+      T.equal(t, same as Allocation, allocation);
+    }, _ => { throw "replay"; }
+  };
+  let refreshHeader: Header = { ...header, method: Method.Refresh };
+  let refreshed = refresh(_request(refreshHeader, [encodeAttribute(DecodedAttr.Lifetime(5), refreshHeader.tid)]), config, identity,
+    credentials, IntegrityKind.Sha1, allocation, null);
+
+  let live = match (refreshed) {
+    Reply(data, next) => {
+      T.equal(t, _lifetime(_message(data)), 5);
+      next as Allocation
+    }, _ => { throw "refresh"; }
+  };
+  let deleted = refresh(_request(refreshHeader, [encodeAttribute(DecodedAttr.Lifetime(0), refreshHeader.tid)]), config, identity,
+    credentials, IntegrityKind.Sha1, live, null);
+
+  match (deleted) {
+    Reply(data, next) => {
+      T.equal(t, _lifetime(_message(data)), 0);
+      T.isNull(t, next);
+    }, _ => { throw "delete"; }
+  };
+  null
+};
+
+let testAllocateErrors = fn(t: Test) {
+  let config = parse("server_ip: 127.0.0.1\nrelay_port_min: 51000\nrelay_port_max: 51001\n");
+  let identity: Identity = { software: "test-turn", serverIp: Bytes.fromHex("7f000001"), serverIp6: null };
+  let peer: Peer = { ip: Bytes.fromHex("7f000001"), port: 50000, localIp: Bytes.fromHex("7f000001"), localPort: 3478 };
+  let credentials: Credentials = { username: "alice", key: "key" };
+  let header: Header = { method: Method.Allocate, class: Class.Request, length: 0,
+    tid: Bytes.fromHex("b7e7a701bc34d686fa87dfae"), rest: "", classicCookie: null };
+  let registry = start(0);
+  let missing = allocate(_request(header, []), peer, config, identity, registry, credentials, IntegrityKind.Sha1, null, null);
+  let tcp = allocate(_request(header, [encodeAttribute(DecodedAttr.RequestedTransport(6), header.tid)]), peer, config, identity, registry, credentials, IntegrityKind.Sha1, null, null);
+  let refreshHeader: Header = { ...header, method: Method.Refresh };
+  let absent = refresh(_request(refreshHeader, []), config, identity, credentials, IntegrityKind.Sha1, null);
+
+  for ((result, code) in [(missing, 400), (tcp, 442), (absent, 437)]) {
+    match (result) { Reply(data, _) => T.equal(t, _code(_message(data)), code), _ => { throw "error"; } }
+  }
+  null
+};
+
+let testQuota = fn(t: Test) {
+  let config = parse("server_ip: 127.0.0.1\nquota: 1\nrelay_port_min: 51000\nrelay_port_max: 51001\n");
+  let identity: Identity = { software: "test-turn", serverIp: Bytes.fromHex("7f000001"), serverIp6: null };
+  let peer: Peer = { ip: Bytes.fromHex("7f000001"), port: 50000, localIp: Bytes.fromHex("7f000001"), localPort: 3478 };
+  let credentials: Credentials = { username: "alice", key: "key" };
+  let header: Header = { method: Method.Allocate, class: Class.Request, length: 0,
+    tid: Bytes.fromHex("b7e7a701bc34d686fa87dfae"), rest: "", classicCookie: null };
+  let request = _request(header, [encodeAttribute(DecodedAttr.RequestedTransport(17), header.tid)]);
+  let registry = start(1);
+  let allocation = match (allocate(request, peer, config, identity, registry, credentials, IntegrityKind.Sha1, null, null)) {
+    Reply(_, next) => next as Allocation, _ => { throw "allocate"; }
+  };
+  let other = _request({ ...header, tid: Bytes.fromHex("b7e7a701bc34d686fa87dfaf") },
+    [encodeAttribute(DecodedAttr.RequestedTransport(17), header.tid)]);
+
+  match (allocate(other, peer, config, identity, registry, credentials, IntegrityKind.Sha1, null, null)) {
+    Reply(data, _) => T.equal(t, _code(_message(data)), 486), _ => { throw "quota"; }
+  };
+  refresh(_request({ ...header, method: Method.Refresh }, [encodeAttribute(DecodedAttr.Lifetime(0), header.tid)]),
+    config, identity, credentials, IntegrityKind.Sha1, allocation, null);
+  match (allocate(other, peer, config, identity, registry, credentials, IntegrityKind.Sha1, null, null)) {
+    Reply(data, _) => T.equal(t, _message(data).header.class, Class.Success), _ => { throw "released"; }
+  }
+  null
+};
