@@ -1,0 +1,51 @@
+package turn;
+
+import std.net.Tcp as Tcp;
+import std.net.Udp as Udp;
+import { parseV4, parseV6 } from std.net.Ip;
+import { frameLength } from packet.Stun;
+import { Transport } from turn.Config;
+import type { Running } from turn.Listen;
+import { listen } from turn.Listen;
+import type { Identity } from turn.Stun;
+
+export let identity: Identity = {
+  software: "test-turn", serverIp: parseV4("192.0.2.10"), serverIp6: parseV6("2001:db8::10"),
+};
+
+// A server listening on HOST at a port of its own choosing.
+export let start = fn(transport: Transport, host: Bytes): Running {
+  listen({ transport, secure: false, host, port: 0 }, identity, null)
+};
+
+// Sends RAW to the server at HOST and PORT from a new socket, and gives the reply with the
+// client's own port. The reply is null when none comes within WAIT milliseconds or the server
+// closes the connection; a stream reply is read until the whole STUN message is in.
+export let exchange = fn(transport: Transport, host: Bytes, port: I32, raw: Bytes, wait: I32 = 2000): Tuple<?Bytes, I32> {
+  match (transport) {
+    Udp => {
+      let socket = Udp.bind(host, 0);
+      socket.sendToHost(raw, host, port);
+      let packet = socket.receiveWithin(2048, wait);
+      let local = socket.port();
+      socket.close();
+      (match (packet) { null => null, datagram => datagram.data }, local)
+    },
+    Tcp => {
+      let stream = Tcp.connect(host, port);
+      stream.write(raw);
+      let reply = "";
+      let length = 0;
+
+      while (length == 0) {
+        let more = stream.readWithin(2048, wait);
+        if (more == null || more == "") { break; };
+        reply += more as Bytes;
+        length = frameLength(reply);
+      }
+      let local = stream.localPort();
+      stream.close();
+      (length > 0 ? reply : null, local)
+    },
+  }
+};

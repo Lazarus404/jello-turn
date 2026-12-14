@@ -4,6 +4,7 @@ import std.core.Yaml as Yaml;
 import type { Yaml } from std.core.Yaml;
 import { getEnv } from std.io.Env;
 import { readText } from std.io.File;
+import { parse as parseIp, parseV4, parseV6 } from std.net.Ip;
 
 export enum Transport { Udp; Tcp; }
 
@@ -44,8 +45,9 @@ export typedef Overrides = {
 
 export typedef Config = {
   let realm: Bytes;
-  let serverIp: Bytes;
-  let serverIp6: Bytes;
+  // The bytes of server_ip and server_ip6, or null when they are not set.
+  let serverIp: ?Bytes;
+  let serverIp6: ?Bytes;
   let listeners: Array<Listener>;
   let certificates: ?Certificates;
   let users: Array<User>;
@@ -71,8 +73,8 @@ let _get = fn(map: Yaml, key: Bytes): ?Yaml {
   match (Yaml.get(map, key)) { null => null, Null => null, value => value }
 };
 
-// Each reader takes the map, the dotted path of the map's own key ("" at the root), and
-// the key; a null fallback makes the key required, and for a string non-empty.
+/* Each reader takes the map, the dotted path of the map's own key ("" at the root), and
+ * the key; a null fallback makes the key required, and for a string non-empty. */
 let _string = fn(map: Yaml, path: Bytes, key: Bytes, fallback: ?Bytes): Bytes {
   let text = match (_get(map, key)) {
     null => fallback ?? "",
@@ -109,6 +111,17 @@ let _bool = fn(map: Yaml, path: Bytes, key: Bytes, fallback: Bool): Bool {
   }
 };
 
+// The bytes of TEXT, the FAMILY address that NAME gives, read by PARSE.
+let _parsed = fn(text: Bytes, name: Bytes, parse: (Bytes) -> ?Bytes, family: Bytes): Bytes {
+  match (parse(text)) { null => { throw "Config: " + name + " must be an " + family + " address"; }, ip => ip }
+};
+
+// The bytes of the FAMILY address at KEY read by PARSE, or null when KEY is absent.
+let _ip = fn(map: Yaml, key: Bytes, parse: (Bytes) -> ?Bytes, family: Bytes): ?Bytes {
+  let text = _string(map, "", key, "");
+  text == "" ? null : _parsed(text, key, parse, family)
+};
+
 let _isMap = fn(value: Yaml, name: Bytes): Yaml {
   match (value) { Map(_) => value, _ => { throw "Config: " + name + " must be a map"; } }
 };
@@ -137,8 +150,8 @@ let _listener = fn(map: Yaml): Listener {
     host: _string(map, "listener.", "host", null), port: _port(map, "listener.", "port", null) }
 };
 
-// xturn's defaults: plain on 3478 and, given certificates, secure on 5349, each on every IPv4
-// and IPv6 address.
+/* xturn's defaults: plain on 3478 and, given certificates, secure on 5349, each on every IPv4
+ * and IPv6 address. */
 let _defaultListeners = fn(secure: Bool): Array<Listener> {
   let out = Array.new<Listener>(0);
 
@@ -160,18 +173,22 @@ export let parse = fn(text: Bytes): Config {
     { cert: _string(map, "certificates.", "cert", null), key: _string(map, "certificates.", "key", null) }
   });
   let listeners = _get(root, "listeners") == null ? _defaultListeners(certificates != null) : _list(root, "listeners", "listener", _listener);
+
   if (listeners.len() == 0) { throw "Config: listeners must not be empty"; };
 
   if (certificates == null && listeners.first(fn(listener: Listener): Bool { listener.secure }) != null) {
     throw "Config: a secure listener needs certificates";
   };
+
   let otherIp = _string(root, "", "other_ip", "");
   let otherPort = _int(root, "", "other_port", 0, 0, 65535);
+
   if ((otherIp == "") != (otherPort == 0)) { throw "Config: other_ip and other_port go together"; };
+
   let config: Config = {
     realm: _string(root, "", "realm", "turn"),
-    serverIp: _string(root, "", "server_ip", ""),
-    serverIp6: _string(root, "", "server_ip6", ""),
+    serverIp: _ip(root, "server_ip", parseV4, "IPv4"),
+    serverIp6: _ip(root, "server_ip6", parseV6, "IPv6"),
     listeners, certificates,
     users: _list(root, "users", "user", fn(map: Yaml): User {
       { name: _string(map, "user.", "name", null), password: _string(map, "user.", "password", null) }
@@ -194,16 +211,29 @@ export let parse = fn(text: Bytes): Config {
     other: otherIp == "" ? null : { host: otherIp, port: otherPort },
     rfc3489Compat: _bool(root, "", "rfc3489_compat", false),
   };
+
+  if (otherIp != "" && parseIp(otherIp) == null) { throw "Config: other_ip must be an IP address"; };
+
+  if (let is Endpoint as alternate = config.alternateServer) {
+    if (parseIp(alternate.host) == null) { throw "Config: alternate_server.host must be an IP address"; };
+  };
+
   if (config.relayPortMin > config.relayPortMax) { throw "Config: relay_port_min is above relay_port_max"; };
   config
 };
 
 export let override = fn(config: Config, overrides: Overrides): Config {
+  let serverIp = match (overrides.serverIp) {
+    null => config.serverIp,
+    text => _parsed(text, "XTURN_SERVER_IP", parseV4, "IPv4"),
+  };
+
   let listeners = config.listeners.map(fn(listener: Listener): Listener {
     let port = listener.secure ? overrides.turnsPort : overrides.stunPort;
     port == null ? listener : { ...listener, port: port as I32 }
   });
-  { ...config, listeners, serverIp: overrides.serverIp ?? config.serverIp, sharedSecret: overrides.restSecret ?? config.sharedSecret }
+
+  { ...config, listeners, serverIp, sharedSecret: overrides.restSecret ?? config.sharedSecret }
 };
 
 // xturn's environment variables, read through GET, which gives "" for one that is unset.
@@ -221,6 +251,7 @@ export let fromEnv = fn(get: (Bytes) -> Bytes): Overrides {
     if (number < 1 || number > 65535) { throw "Config: " + name + " must be 1 through 65535"; };
     number
   };
+
   { serverIp: text("XTURN_SERVER_IP"), stunPort: port("XTURN_STUN_PORT"), turnsPort: port("XTURN_TURNS_PORT"),
     restSecret: text("XTURN_REST_SECRET") ?? text("XTURN_REST_SHARED_SECRET") }
 };

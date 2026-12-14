@@ -2,6 +2,7 @@ package turn;
 
 import type { Test } from std.testing;
 import std.testing as T;
+import { parseV4, parseV6 } from std.net.Ip;
 import type { Certificates, Config, Endpoint, Listener, RateLimit } from turn.Config;
 import { Transport, fromEnv, override, parse } from turn.Config;
 
@@ -48,7 +49,7 @@ let _throws = fn(t: Test, text: Bytes, message: Bytes) {
 let testParse = fn(t: Test) {
   let config = parse(source);
   T.equal(t, config.realm, "example.org");
-  T.equal(t, (config.serverIp, config.serverIp6), ("192.0.2.1", "2001:db8::1"));
+  T.equal(t, (config.serverIp, config.serverIp6), (parseV4("192.0.2.1"), parseV6("2001:db8::1")));
   T.equal(t, config.listeners.len(), 2);
   T.isTrue(t, _has(config, Transport.Udp, false, "192.0.2.1", 3478));
   T.isTrue(t, _has(config, Transport.Tcp, true, "2001:db8::1", 5349));
@@ -78,7 +79,7 @@ let testDefaults = fn(t: Test) {
   T.equal(t, parse("").listeners.len(), 4);
   T.equal(t, parse("# only a comment\n").realm, "turn");
   T.equal(t, parse("realm:\nrate_limit:\nlisteners:\n"), config);
-  T.equal(t, parse("alternate_server: {host: a.example}\n").alternateServer as Endpoint, { host: "a.example", port: 3478 });
+  T.equal(t, parse("alternate_server: {host: 192.0.2.7}\n").alternateServer as Endpoint, { host: "192.0.2.7", port: 3478 });
   null
 };
 
@@ -106,7 +107,13 @@ let testOverrides = fn(t: Test) {
   let rewritten = override(config, { serverIp: "198.51.100.1", stunPort: 3478, turnsPort: 443, restSecret: "rest" });
   T.equal(t, rewritten.listeners.map(fn(l: Listener): I32 { l.port }), [3478, 3478, 443, 443]);
   T.equal(t, rewritten.listeners[1].host, "::");
-  T.equal(t, (rewritten.serverIp, rewritten.sharedSecret), ("198.51.100.1", "rest"));
+  T.equal(t, (rewritten.serverIp, rewritten.sharedSecret), (parseV4("198.51.100.1"), "rest"));
+
+  let bad = try {
+    override(config, { serverIp: "nope", stunPort: null, turnsPort: null, restSecret: null });
+    "ok"
+  } catch (e) { e as Bytes };
+  T.equal(t, bad, "Config: XTURN_SERVER_IP must be an IPv4 address");
   T.equal(t, override(config, { serverIp: null, stunPort: null, turnsPort: null, restSecret: null }), config);
   let secureOnly = override(config, { serverIp: null, stunPort: null, turnsPort: 443, restSecret: null });
   T.equal(t, secureOnly.listeners.map(fn(l: Listener): I32 { l.port }), [9999, 8888, 443, 443]);
@@ -155,6 +162,7 @@ let testRejects = fn(t: Test) {
   _throws(t, "users:\n  - name: alice\n", "user.password is required");
   _throws(t, "rate_limit:\n  max: 5\n", "rate_limit.window is required");
   _throws(t, "alternate_server:\n  port: 3478\n", "alternate_server.host is required");
+  _throws(t, "alternate_server: {host: turn2.example}\n", "alternate_server.host must be an IP address");
   _throws(t, "allocation_lifetime: 0\n", "allocation_lifetime must be 1 through 2147483647");
   _throws(t, "quota: 99999999999\n", "quota must be 0 through 2147483647");
   _throws(t, "quota: many\n", "quota must be an integer");
@@ -163,5 +171,8 @@ let testRejects = fn(t: Test) {
   _throws(t, "relay_port_min: 60000\nrelay_port_max: 50000\n", "relay_port_min is above relay_port_max");
   _throws(t, "other_ip: 192.0.2.3\n", "other_ip and other_port go together");
   _throws(t, "- a\n", "root must be a map");
+  _throws(t, "server_ip: 2001:db8::1\n", "server_ip must be an IPv4 address");
+  _throws(t, "server_ip6: 192.0.2.1\n", "server_ip6 must be an IPv6 address");
+  _throws(t, "other_ip: turn.example\nother_port: 3479\n", "other_ip must be an IP address");
   null
 };

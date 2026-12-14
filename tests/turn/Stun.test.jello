@@ -1,0 +1,137 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.net.Ip as Ip;
+import type { Peer } from quiver.Sockets;
+import {
+  Address, Attr, Class, DecodedAttr, decodeMessage, encodeAttribute, encodeMessage, Header, IntegrityKind, Message,
+  MessageResult, Method, VerifyResult,
+} from packet.Stun;
+import { Transport } from turn.Config;
+import { exchange, identity, start } from turn.Client;
+import type { Identity } from turn.Stun;
+import { binding, reply } from turn.Stun;
+
+// The bytes of the address TEXT.
+let _ip = fn(text: Bytes): Bytes { Ip.parse(text) as Bytes };
+
+// A peer at HOST reaching the server at LOCAL.
+let _at = fn(host: Bytes, local: Bytes): Peer { { ip: _ip(host), port: 32853, localIp: _ip(local), localPort: 3478 } };
+
+let peer = _at("192.0.2.1", "192.0.2.2");
+let header: Header = { method: Method.Binding, class: Class.Request, length: 0,
+  tid: Bytes.fromHex("b7e7a701bc34d686fa87dfae"), rest: "", classicCookie: null };
+let request = encodeMessage(header, [], null) as Bytes;
+
+let _message = fn(raw: ?Bytes): Message {
+  match (decodeMessage(raw as Bytes)) { Message(value) => value, Malformed => { throw "malformed reply"; } }
+};
+
+// The reply to RAW from a server with IDENTITY, which PEER reached.
+let _ask = fn(raw: Bytes, ?at: Peer, ?server: Identity): ?Bytes {
+  reply(decodeMessage(raw), binding(at ?? peer, server ?? identity))
+};
+
+let _request = fn(changed: Header, attrs: Array<Attr>): ?Bytes { _ask(encodeMessage(changed, attrs, null) as Bytes) };
+
+let _mapped = fn(values: Array<DecodedAttr>): ?Address {
+  match (values.first(fn(value: DecodedAttr): Bool { if (let XorMappedAddress(_) = value) { true } else { false } })) {
+    XorMappedAddress(address) => address,
+    _ => null,
+  }
+};
+
+let _origin = fn(values: Array<DecodedAttr>): ?Address {
+  match (values.first(fn(value: DecodedAttr): Bool { if (let ResponseOrigin(_) = value) { true } else { false } })) {
+    ResponseOrigin(address) => address,
+    _ => null,
+  }
+};
+
+let testBinding = fn(t: Test) {
+  let response = _message(_ask(request));
+  T.equal(t, (response.header.method, response.header.class, response.header.tid), (Method.Binding, Class.Success, header.tid));
+  let mapped = Address.V4(32853, Bytes.fromHex("c0000201"));
+  T.equal(t, _mapped(response.values), mapped);
+  T.isTrue(t, response.values.contains(DecodedAttr.MappedAddress(mapped)));
+  T.equal(t, _origin(response.values), Address.V4(3478, Bytes.fromHex("c0000202")));
+  T.isTrue(t, response.attrs.contains(Attr.Software("test-turn")));
+  T.equal(t, response.verify(null), VerifyResult.Verified(IntegrityKind.None, true));
+  null
+};
+
+let testPeerAddresses = fn(t: Test) {
+  let v6 = _message(_ask(request, _at("fe80::1", "fe80::2")));
+  T.equal(t, _mapped(v6.values), Address.V6(32853, Bytes.fromHex("fe800000000000000000000000000001")));
+  T.equal(t, _origin(v6.values), Address.V6(3478, Bytes.fromHex("fe800000000000000000000000000002")));
+  null
+};
+
+let testWildcardOrigin = fn(t: Test) {
+  T.equal(t, _origin(_message(_ask(request, _at("192.0.2.1", "0.0.0.0"))).values), Address.V4(3478, Bytes.fromHex("c000020a")));
+  T.equal(t, _origin(_message(_ask(request, _at("2001:db8::1", "::"))).values),
+    Address.V6(3478, Bytes.fromHex("20010db8000000000000000000000010")));
+  T.isNull(t, _origin(_message(_ask(request, _at("192.0.2.1", "0.0.0.0"), { ...identity, serverIp: null })).values));
+  null
+};
+
+let testUnknownRequired = fn(t: Test) {
+  let response = _message(_request(header, [Attr.Unknown(0x1234, "\x00\x00\x00\x00")]));
+  T.equal(t, response.header.class, Class.Error);
+  T.isTrue(t, response.values.contains(DecodedAttr.ErrorCode(420, "Unknown Attribute")));
+  T.isTrue(t, response.values.contains(DecodedAttr.UnknownAttributes([0x1234])));
+  T.isTrue(t, response.attrs.contains(Attr.Software("test-turn")));
+  T.isNull(t, _mapped(response.values));
+  null
+};
+
+let testUnhandledRfc5780 = fn(t: Test) {
+  let change = _request(header, [encodeAttribute(DecodedAttr.ChangeRequest(true, true), header.tid)]);
+  T.isTrue(t, _message(change).values.contains(DecodedAttr.UnknownAttributes([0x0003])));
+  let port = _request(header, [Attr.ResponsePort("\x0d\x96\x00\x00"), Attr.Unknown(0x1234, "")]);
+  T.isTrue(t, _message(port).values.contains(DecodedAttr.UnknownAttributes([0x1234, 0x0027])));
+  let twice = _request(header, [Attr.Unknown(0x1234, ""), Attr.Unknown(0x1234, ""), Attr.ResponsePort("\x0d\x96\x00\x00"), Attr.ResponsePort("\x0d\x96\x00\x00")]);
+  T.isTrue(t, _message(twice).values.contains(DecodedAttr.UnknownAttributes([0x1234, 0x0027])));
+  null
+};
+
+let testUnknownOptional = fn(t: Test) {
+  T.equal(t, _message(_request(header, [Attr.Unknown(0x8055, "\x00\x00\x00\x00")])).header.class, Class.Success);
+  null
+};
+
+let testDrops = fn(t: Test) {
+  T.isNull(t, _request({ ...header, class: Class.Indication }, []));
+  T.isNull(t, _request({ ...header, class: Class.Indication }, [Attr.Unknown(0x1234, "\x00\x00\x00\x00")]));
+  T.isNull(t, _request({ ...header, class: Class.Success }, []));
+  T.isNull(t, _request({ ...header, method: Method.Allocate }, []));
+  T.isNull(t, _request({ ...header, method: Method.Other(0x050) }, []));
+  T.isNull(t, reply(MessageResult.Malformed, binding(peer, identity)));
+  null
+};
+
+// xturn's RFC 5389 cases, over loopback against a running server.
+let testLoopback = fn(t: Test) {
+  let cookie = Bytes.slice(request, 0, 4) + "\xde\xad\xbe\xef" + Bytes.slice(request, 8, request.len() - 8);
+  let forged = Bytes.slice(request, 0, request.len() - 1) + bits[u8(request.get(request.len() - 1) ^ 1)];
+  let indication = encodeMessage({ ...header, class: Class.Indication }, [], null) as Bytes;
+
+  for (setup in [(Transport.Udp, "127.0.0.1"), (Transport.Tcp, "127.0.0.1"), (Transport.Udp, "::1")]) {
+    let (transport, host) = setup;
+    let server = start(transport, host);
+
+    try {
+      let (raw, local) = exchange(transport, host, server.port, request);
+      let values = _message(raw).values;
+      T.equal(t, match (_mapped(values)) { V4(port, _) => port, V6(port, _) => port, null => -1 }, local);
+      T.isTrue(t, _origin(values) != null);
+      for (bad in [cookie, forged, indication]) { T.isNull(t, exchange(transport, host, server.port, bad, 100).0); }
+    } catch (e) {
+      server.stop();
+      throw e;
+    };
+    server.stop();
+  }
+  null
+};

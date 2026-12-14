@@ -1,0 +1,58 @@
+package turn;
+
+import type { Exit, Process } from std.concurrent.Process;
+import type { Config as DtlsConfig } from std.net.Dtls;
+import type { Config as TlsConfig } from std.net.Tls;
+import type { Peer, Server, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+import { serveDtls } from quiver.Dtls;
+import { serveTcp } from quiver.Tcp;
+import { serveUdp } from quiver.Udp;
+import { frameLength, MessageResult, decodeMessage } from packet.Stun;
+import type { Listener } from turn.Config;
+import type { Identity } from turn.Stun;
+import { binding, reply } from turn.Stun;
+
+// The TLS and DTLS configs every secure listener shares.
+export typedef Secure = {
+  let tls: TlsConfig;
+  let dtls: DtlsConfig;
+};
+
+// A listener that is serving: the port it is bound to, a wait for it to end, and a way to stop it.
+export typedef Running = {
+  let port: I32;
+  let join: () -> Exit;
+  let stop: () -> Bool;
+};
+
+// Answers each STUN request on its own and ignores everything else.
+let _service = fn(identity: Identity): Service<MessageResult, Bytes> {
+  {
+    frame: frameLength, decode: decodeMessage,
+    open: fn(peer: Peer, _: Process<Bytes>): Session<MessageResult, Bytes> {
+      let replies = binding(peer, identity);
+      {
+        packet: fn(packet: MessageResult): Action {
+          match (reply(packet, replies)) { null => Action.Continue, data => Action.Reply(data) }
+        },
+        message: fn(_: Bytes): Action { Action.Continue },
+      }
+    },
+  }
+};
+
+let _running<C> = fn(server: Server<C>): Running {
+  { port: server.listeningPort, join: fn(): Exit { server.process.join() }, stop: fn(): Bool { server.stop() } }
+};
+
+// Starts serving LISTENER; a secure one needs SECURE.
+export let listen = fn(listener: Listener, identity: Identity, secure: ?Secure): Running {
+  let service = _service(identity);
+  let (host, port) = (listener.host, listener.port);
+
+  match (listener.transport) {
+    Udp => listener.secure ? _running(serveDtls(host, port, service, (secure as Secure).dtls)) : _running(serveUdp(host, port, service)),
+    Tcp => _running(serveTcp(host, port, service, listener.secure ? (secure as Secure).tls : null)),
+  }
+};
