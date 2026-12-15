@@ -1,9 +1,10 @@
 package turn;
 
 import std.net.Tcp as Tcp;
+import type { Stream } from std.net.Tcp;
 import std.net.Udp as Udp;
 import { parseV4, parseV6 } from std.net.Ip;
-import { decodeMessage, frameLength, Message } from packet.Stun;
+import { Attr, decodeMessage, frameLength, Message } from packet.Stun;
 import { parse, Transport } from turn.Config;
 import type { Running } from turn.Listen;
 import { listen } from turn.Listen;
@@ -20,9 +21,30 @@ export let start = fn(transport: Transport, host: Bytes, ?auth: Auth): Running {
   listen({ transport, secure: false, host, port: 0 }, parse("relay_port_min: 50000\nrelay_port_max: 50010\n"), identity, auth, startRegistry(0), null)
 };
 
+// The NONCE in MESSAGE, which must have one.
+export let nonceOf = fn(message: Message): Bytes {
+  match (message.attrs.first(fn(attr: Attr): Bool { if (let Nonce(_) = attr) { true } else { false } })) {
+    Nonce(value) => value,
+    _ => { throw "no nonce"; },
+  }
+};
+
 // The STUN message RAW, which must be one.
 export let decoded = fn(raw: ?Bytes): Message {
   match (decodeMessage(raw as Bytes)) { Message(value) => value, Malformed => { throw "malformed reply"; } }
+};
+
+/* Reads STREAM until a whole STUN message is in, waiting at most WAIT milliseconds for each
+ * read; null when it closes or goes quiet first. */
+export let readMessage = fn(stream: Stream, wait: I32): ?Bytes {
+  let reply = "";
+
+  while (frameLength(reply) == 0) {
+    let more = stream.readWithin(2048, wait);
+    if (more == null || more == "") { return null; };
+    reply += more as Bytes;
+  }
+  reply
 };
 
 /* Sends RAW to the server at HOST and PORT from a new socket, and gives the reply with the
@@ -41,18 +63,10 @@ export let exchange = fn(transport: Transport, host: Bytes, port: I32, raw: Byte
     Tcp => {
       let stream = Tcp.connect(host, port);
       stream.write(raw);
-      let reply = "";
-      let length = 0;
-
-      while (length == 0) {
-        let more = stream.readWithin(2048, wait);
-        if (more == null || more == "") { break; };
-        reply += more as Bytes;
-        length = frameLength(reply);
-      }
+      let reply = readMessage(stream, wait);
       let local = stream.localPort();
       stream.close();
-      (length > 0 ? reply : null, local)
+      (reply, local)
     },
   }
 };

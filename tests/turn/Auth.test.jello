@@ -8,7 +8,7 @@ import type { User } from turn.Config;
 import { Transport } from turn.Config;
 import type { Auth, Credentials } from turn.Auth;
 import { authenticate, nonce, start, validNonce, Verdict } from turn.Auth;
-import { decoded, exchange, identity, start as serve } from turn.Client;
+import { decoded, exchange, identity, nonceOf, start as serve } from turn.Client;
 import {
   Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, Header, IntegrityKind, longTermKey, Message, Method,
   userhash,
@@ -56,13 +56,6 @@ let _code = fn(verdict: Verdict): I32 {
   }
 };
 
-let _nonceOf = fn(message: Message): Bytes {
-  match (message.attrs.first(fn(attr: Attr): Bool { if (let Nonce(_) = attr) { true } else { false } })) {
-    Nonce(value) => value,
-    _ => { throw "no nonce"; },
-  }
-};
-
 let testNonce = fn(t: Test) {
   let value = nonce(auth, ip, now);
   // The cookie's flags are Base64 of 0xc00000: PASSWORD-ALGORITHMS and USERHASH.
@@ -84,7 +77,7 @@ let testChallenge = fn(t: Test) {
   let reply = _refusal(challenge);
   T.equal(t, reply.header.class, Class.Error);
   T.equal(t, _code(challenge), 401);
-  T.isTrue(t, validNonce(auth, ip, _nonceOf(reply), now));
+  T.isTrue(t, validNonce(auth, ip, nonceOf(reply), now));
   T.isTrue(t, reply.attrs.contains(Attr.Realm(realm)));
   T.isTrue(t, reply.attrs.contains(algorithms));
   T.isTrue(t, reply.attrs.contains(Attr.Software(identity.software)));
@@ -127,7 +120,7 @@ let testEcho = fn(t: Test) {
 let testStale = fn(t: Test) {
   let expired = authenticate(auth, _request(_alice(), md5), ip, now + 3601);
   T.equal(t, _code(expired), 438);
-  T.isTrue(t, validNonce(auth, ip, _nonceOf(_refusal(expired)), now + 3601));
+  T.isTrue(t, validNonce(auth, ip, nonceOf(_refusal(expired)), now + 3601));
   T.isTrue(t, _refusal(expired).attrs.contains(algorithms));
   let forged = [Attr.Username("alice"), Attr.Realm(realm), Attr.Nonce("obMatJos2wAAAforged")];
   T.equal(t, _code(_check(_request(forged, md5))), 438);
@@ -205,7 +198,7 @@ let testLoopback = fn(t: Test) {
     let server = serve(transport, "127.0.0.1", auth);
     let challenge = decoded(exchange(transport, "127.0.0.1", server.port, request).0);
     T.equal(t, challenge.header.class, Class.Error);
-    let issued = _nonceOf(challenge);
+    let issued = nonceOf(challenge);
     let clock = Date.now().time / 1000;
     T.isTrue(t, validNonce(auth, Bytes.fromHex("7f000001"), issued, clock));
     T.equal(t, validNonce(auth, Bytes.fromHex("7f000001"), issued, clock + 3602), false);

@@ -33,8 +33,14 @@ export let start = fn(quota: I32): Registry {
   }
 };
 
-export let claim = fn(registry: Registry, username: Bytes): Bool {
-  Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username, reply) })
+/* Counts an allocation against USERNAME's quota, if it has room; null, for no credentials, is
+ * never limited. */
+export let claim = fn(registry: Registry, ?username: Bytes): Bool {
+  if (username == null) { return true; };
+  Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username as Bytes, reply) })
 };
 
-export let release = fn(registry: Registry, username: Bytes) { registry.process.send(Request.Release(username)); };
+// Frees a place in USERNAME's quota that claim counted.
+export let release = fn(registry: Registry, ?username: Bytes) {
+  if (let is Bytes as name = username) { registry.process.send(Request.Release(name)); };
+};

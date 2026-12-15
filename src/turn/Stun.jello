@@ -22,11 +22,11 @@ export typedef Binding = {
 };
 
 // The addresses a wildcard listener is bound to.
-let _ANY_V4 = Bytes.fromHex("00000000");
+export let ANY_V4 = Bytes.fromHex("00000000");
 let _ANY_V6 = Bytes.fromHex("00000000000000000000000000000000");
 
 // The address of the four or sixteen bytes IP at PORT, or null when IP is neither.
-let _address = fn(ip: ?Bytes, port: I32): ?Address {
+export let toAddress = fn(ip: ?Bytes, port: I32): ?Address {
   match (ip) {
     null => null,
     bytes => match (bytes.len()) { 4 => Address.V4(port, bytes), 16 => Address.V6(port, bytes), _ => null },
@@ -36,16 +36,16 @@ let _address = fn(ip: ?Bytes, port: I32): ?Address {
 /* What PEER's replies carry. A wildcard listener's RESPONSE-ORIGIN is the configured server
  * address of its family, and none when there is none. */
 export let binding = fn(peer: Peer, identity: Identity): Binding {
-  let mapped = _address(peer.ip, peer.port) as Address;
+  let mapped = toAddress(peer.ip, peer.port) as Address;
 
-  let local = if (peer.localIp == _ANY_V4) {
+  let local = if (peer.localIp == ANY_V4) {
     identity.serverIp
   } else if (peer.localIp == _ANY_V6) {
     identity.serverIp6
   } else {
     peer.localIp
   };
-  let origin = _address(local, peer.localPort);
+  let origin = toAddress(local, peer.localPort);
   let software = Attr.Software(identity.software);
   let fixed = [encodeAttribute(DecodedAttr.MappedAddress(mapped), "")];
   if (let is Address as address = origin) { fixed.push(encodeAttribute(DecodedAttr.ResponseOrigin(address), "")); };
@@ -58,11 +58,23 @@ let _unhandled = fn(attr: Attr): Bool {
   match (attr) { ChangeRequest(_) => true, Padding(_) => true, ResponsePort(_) => true, _ => false }
 };
 
-// The error response to MESSAGE: ERROR-CODE with CODE and REASON, then ATTRS, then SOFTWARE.
-export let failure = fn(message: Message, code: I32, reason: Bytes, attrs: Array<Attr>, software: Attr): Bytes {
+/* The error response to MESSAGE: ERROR-CODE with CODE and REASON, then ATTRS, then SOFTWARE,
+ * signed with KEY when there is one, by SHA-256 when SHA256 says so. */
+export let failure = fn(message: Message, code: I32, reason: Bytes, attrs: Array<Attr>, software: Attr, ?key: Bytes,
+  ?sha256: Bool): Bytes {
   let all = [encodeAttribute(DecodedAttr.ErrorCode(code, reason), "")].appendFrom(attrs, 0);
   all.push(software);
-  encodeMessage({ ...message.header, class: Class.Error, length: 0, rest: "" }, all, null) as Bytes
+  encodeMessage({ ...message.header, class: Class.Error, length: 0, rest: "" }, all, key, sha256 ?? false) as Bytes
+};
+
+/* The types of MESSAGE's comprehension-required attributes this server cannot act on: those
+ * jello-packet does not know, and those SKIPPED picks out, each once. */
+export let unknownTypes = fn(message: Message, skipped: (Attr) -> Bool): Array<I32> {
+  let unknown = Array.new<I32>(0);
+  let add = fn(id: I32) { if (!unknown.contains(id)) { unknown.push(id); } };
+  message.unknownRequired.forEach(add);
+  for (attr in message.attrs) { if (skipped(attr)) { add(attrId(attr).0); } }
+  unknown
 };
 
 // The response to a modern STUN packet, or null when RFC 8489 says to drop it.
@@ -70,10 +82,7 @@ export let reply = fn(packet: MessageResult, binding: Binding): ?Bytes {
   let message = match (packet) { Message(value) => value, Malformed => { return null; } };
   if (message.header.class != Class.Request || message.header.method != Method.Binding) { return null; };
   let tid = message.header.tid;
-  let unknown = Array.new<I32>(0);
-  let add = fn(id: I32) { if (!unknown.contains(id)) { unknown.push(id); } };
-  message.unknownRequired.forEach(add);
-  for (attr in message.attrs) { if (_unhandled(attr)) { add(attrId(attr).0); } }
+  let unknown = unknownTypes(message, _unhandled);
 
   if (unknown.len() > 0) {
     return failure(message, 420, "Unknown Attribute", [encodeAttribute(DecodedAttr.UnknownAttributes(unknown), tid)], binding.software);

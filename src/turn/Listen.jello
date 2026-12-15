@@ -15,10 +15,9 @@ import { authenticate, Verdict } from turn.Auth;
 import std.sys.Date as Date;
 import type { Identity } from turn.Stun;
 import { binding, reply } from turn.Stun;
-import type { Allocation } from turn.Allocate;
-import { allocate, refresh, Result } from turn.Allocate;
+import type { Allocation, Login } from turn.Allocate;
+import { allocate, expired, refresh, Result, teardown } from turn.Allocate;
 import type { Registry } from turn.Registry;
-import { release } from turn.Registry;
 
 // The TLS and DTLS configs every secure listener shares.
 export typedef Secure = {
@@ -33,25 +32,29 @@ export typedef Running = {
   let stop: () -> Bool;
 };
 
-/* Refuses a request from PEER whose credentials do not check out, when AUTH is configured.
- * Binding requests never get here: each has its reply already. */
-let _authenticated = fn(message: Message, auth: ?Auth, peer: Peer, config: Config, identity: Identity, registry: Registry,
+/* Answers MESSAGE from PEER when it is an Allocate or Refresh request, once its credentials check
+ * out when AUTH is configured. Binding requests never get here: each has its reply already. The
+ * result carries the peer's allocation as the request leaves it. */
+let _handle = fn(message: Message, auth: ?Auth, peer: Peer, config: Config, identity: Identity, registry: Registry,
   allocation: ?Allocation, session: Process<Bytes>): Result {
   if (message.header.class != Class.Request) { return Result.Continue(allocation); };
-  let stored = match (allocation) { null => null, current => current.credentials };
+  let served = match (message.header.method) { Allocate => true, Refresh => true, _ => false };
+  if (!served) { return Result.Continue(allocation); };
+  let login: ?Login = null;
 
   if (let is Auth as checker = auth) {
-    return match (authenticate(checker, message, peer.ip, Date.now().time / 1000,
-      message.header.method == Method.Refresh ? stored : null)) {
-      Refused(reply) => Result.Reply(reply, allocation),
-      Allowed(credentials, integrity) => match (message.header.method) {
-        Allocate => allocate(message, peer, config, identity, registry, credentials, integrity, allocation, session),
-        Refresh => refresh(message, config, identity, credentials, integrity, allocation, session),
-        _ => Result.Continue(allocation),
-      },
-    }
+    let owner = match (allocation) { null => null, current => current.login };
+    let stored = match (owner) { null => null, value => value.credentials };
+
+    match (authenticate(checker, message, peer.ip, Date.now().time / 1000, stored)) {
+      Refused(reply) => { return Result.Reply(reply, allocation); },
+      Allowed(credentials, integrity) => login = { credentials, integrity },
+    };
   };
-  Result.Continue(allocation)
+
+  message.header.method == Method.Allocate
+    ? allocate(message, peer, config, identity, registry, login, allocation, session)
+    : refresh(message, config, identity, login, allocation, session)
 };
 
 // Answers each STUN request on its own and ignores everything else.
@@ -66,7 +69,7 @@ let _service = fn(config: Config, identity: Identity, auth: ?Auth, registry: Reg
           if (let is Bytes as data = reply(packet, replies)) { return Action.Reply(data); };
 
           match (packet) {
-            Message(message) => match (_authenticated(message, auth, peer, config, identity, registry, allocation, session)) {
+            Message(message) => match (_handle(message, auth, peer, config, identity, registry, allocation, session)) {
               Reply(data, next) => {
                 allocation = next;
                 Action.Reply(data)
@@ -81,14 +84,20 @@ let _service = fn(config: Config, identity: Identity, auth: ?Auth, registry: Reg
         },
         message: fn(value: Bytes): Action {
           if (let is Allocation as current = allocation) {
-            if (current.expiry == value) {
-              current.socket.close();
-              release(current.registry, current.credentials.username);
+            if (expired(current, value)) {
+              teardown(current);
               allocation = null;
             };
           };
           Action.Continue
         },
+        // The session's end, however it comes, frees its allocation.
+        close: fn() {
+          if (let is Allocation as current = allocation) { teardown(current); };
+          allocation = null;
+        },
+        // A session with an allocation lasts as long as the allocation, however quiet its peer.
+        holds: fn(): Bool { allocation != null },
       }
     },
   }
