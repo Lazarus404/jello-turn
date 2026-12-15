@@ -5,43 +5,70 @@ import std.net.Ip as Ip;
 import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
 import std.concurrent.Process as Process;
-import type { Inbox, Process } from std.concurrent.Process;
-import type { Credentials } from turn.Auth;
-import type { Config } from turn.Config;
+import type { Process } from std.concurrent.Process;
+import type { HashMap } from std.core.HashMap;
+import { HashMap } from std.core.HashMap;
+import type { Login } from turn.Auth;
+import type { Config, Endpoint, Listener } from turn.Config;
 import type { Peer } from quiver.Sockets;
 import type { Registry } from turn.Registry;
-import { claim, release } from turn.Registry;
+import type { Owner } from turn.Registry;
+import { bind, claim, free } from turn.Registry;
+import type { Command } from turn.Session;
 import type { Identity } from turn.Stun;
 import { ANY_V4, failure, toAddress, unknownTypes } from turn.Stun;
 import { Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, IntegrityKind, Message } from packet.Stun;
 
-// The credentials a request was authenticated with, whose key and integrity kind sign its response.
-export typedef Login = {
-  let credentials: Credentials;
-  let integrity: IntegrityKind;
+/* What an allocation needs of the config, kept apart so its process holds no more than this:
+ * relay ports, lifetimes in seconds, where to send clients when the ports are full, and the
+ * address and listener ports the server is advertised at. */
+export typedef Terms = {
+  let relayPortMin: I32;
+  let relayPortMax: I32;
+  let allocationLifetime: I32;
+  let permissionLifetime: I32;
+  let channelLifetime: I32;
+  let alternateServer: ?Endpoint;
+  let serverIp: ?Bytes;
+  let listenerPorts: Array<I32>;
 };
 
-/* The marker a session is sent when an allocation's lifetime runs out, and the process that
- * waits to send it. */
-export typedef Expiry = {
-  let marker: Bytes;
-  let process: Process<I32>;
+export let termsOf = fn(config: Config): Terms {
+  {
+    relayPortMin: config.relayPortMin, relayPortMax: config.relayPortMax, allocationLifetime: config.allocationLifetime,
+    permissionLifetime: config.permissionLifetime, channelLifetime: config.channelLifetime,
+    alternateServer: config.alternateServer, serverIp: config.serverIp,
+    listenerPorts: config.listeners.map(fn(listener: Listener): I32 { listener.port }),
+  }
 };
 
-/* One allocation owns its relay socket until Refresh 0, its expiry or the end of its session
- * tears it down. Its login is null when the server needs no credentials, and its expiry null
- * without a session to expire it in. */
+/* One allocation: the relay socket it owns, whose address is RELAY, until Refresh 0, the lapse of
+ * its lifetime or the end of its process, and TOKEN, under which the registry keeps its relay
+ * address and its place in its owner's quota. Permissions map a peer IP, and channels a number, to
+ * when they lapse; peers mirror
+ * channels, mapping an address back to its channel; hairpins map a peer at the relay's own IP to
+ * the allocation, if any, that owns it. CLIENT is the client's IP, and STREAM whether it is reached
+ * over a stream, which pads ChannelData. */
 export typedef Allocation = {
   let socket: Socket;
-  let login: ?Login;
   let relay: Address;
   let allocateTid: Bytes;
   let allocateReply: Bytes;
   let registry: Registry;
-  let expiry: ?Expiry;
+  let token: Bytes;
+  let terms: Terms;
+  let identity: Identity;
+  let client: Bytes;
+  let stream: Bool;
+  let lapses: I64;
+  let permissions: HashMap<Bytes, I64>;
+  let channels: HashMap<I32, Tuple<Address, I64>>;
+  let peers: HashMap<Address, I32>;
+  let hairpins: HashMap<Address, Owner>;
 };
 
-export enum Result { Reply(data: Bytes, allocation: ?Allocation); Continue(allocation: ?Allocation); }
+// Whether an Allocate may go ahead, and the IPv4 address its relay is advertised at when it may.
+export enum Check { Refused(reply: Bytes); Accepted(advertised: Bytes); }
 
 // The IPv4 family in REQUESTED-ADDRESS-FAMILY, the only one relays are opened in.
 let _IPV4 = 1;
@@ -59,8 +86,8 @@ let _requested = fn(message: Message): ?I64 {
 
 /* RFC 8656's lifetime for a request asking for REQUESTED seconds: at most the maximum and at
  * least the configured default, which is also what a request without LIFETIME gets. */
-let _lifetime = fn(requested: ?I64, config: Config): I32 {
-  let fallback = config.allocationLifetime > _MAX_LIFETIME ? _MAX_LIFETIME : config.allocationLifetime;
+let _lifetime = fn(requested: ?I64, terms: Terms): I32 {
+  let fallback = terms.allocationLifetime > _MAX_LIFETIME ? _MAX_LIFETIME : terms.allocationLifetime;
 
   match (requested) {
     null => fallback,
@@ -84,9 +111,12 @@ let _unsupported = fn(attr: Attr): Bool {
 
 let _nothing = fn(_: Attr): Bool { false };
 
-// The 420 that names MESSAGE's UNKNOWN attributes, signed as LOGIN's request was.
-let _unknown = fn(message: Message, unknown: Array<I32>, identity: Identity, ?login: Login): Bytes {
-  _failure(message, 420, "Unknown Attribute", identity, login, [encodeAttribute(DecodedAttr.UnknownAttributes(unknown), message.header.tid)])
+/* The 420 naming the attributes of MESSAGE this server does not understand, or that UNSUPPORTED
+ * marks, signed as LOGIN's request was; null when there are none. */
+export let refuseUnknown = fn(message: Message, identity: Identity, ?login: Login, ?unsupported: (Attr) -> Bool): ?Bytes {
+  let unknown = unknownTypes(message, unsupported ?? _nothing);
+  if (unknown.len() == 0) { return null; };
+  refuse(message, 420, "Unknown Attribute", identity, login, [encodeAttribute(DecodedAttr.UnknownAttributes(unknown), message.header.tid)])
 };
 
 // Whether MESSAGE asks for a relay in a family other than IPv4.
@@ -102,44 +132,44 @@ let _key = fn(?login: Login): ?Bytes { match (login) { null => null, value => va
 let _sha256 = fn(?login: Login): Bool { match (login) { null => false, value => value.integrity == IntegrityKind.Sha256 } };
 
 // The success response to MESSAGE: ATTRS then SOFTWARE, signed as LOGIN's request was.
-let _success = fn(message: Message, attrs: Array<Attr>, identity: Identity, ?login: Login): Bytes {
+export let succeed = fn(message: Message, attrs: Array<Attr>, identity: Identity, ?login: Login): Bytes {
   attrs.push(Attr.Software(identity.software));
   encodeMessage({ ...message.header, class: Class.Success, length: 0, rest: "" }, attrs, _key(login), _sha256(login)) as Bytes
 };
 
 // The error response to MESSAGE, signed as LOGIN's request was.
-let _failure = fn(message: Message, code: I32, reason: Bytes, identity: Identity, ?login: Login, ?attrs: Array<Attr>): Bytes {
+export let refuse = fn(message: Message, code: I32, reason: Bytes, identity: Identity, ?login: Login, ?attrs: Array<Attr>): Bytes {
   failure(message, code, reason, attrs ?? Array.new<Attr>(0), Attr.Software(identity.software), _key(login), _sha256(login))
 };
 
 /* The refusal of an Allocate the relay ports have no room for: 300 to the alternate server when
  * there is one, else 508. */
-let _unavailable = fn(message: Message, config: Config, identity: Identity, ?login: Login): Bytes {
-  match (config.alternateServer) {
-    null => _failure(message, 508, "Insufficient Capacity", identity, login),
+let _unavailable = fn(message: Message, terms: Terms, identity: Identity, ?login: Login): Bytes {
+  match (terms.alternateServer) {
+    null => refuse(message, 508, "Insufficient Capacity", identity, login),
     alternate => {
       let address = toAddress(Ip.parse(alternate.host), alternate.port) as Address;
-      _failure(message, 300, "Try Alternate", identity, login, [encodeAttribute(DecodedAttr.AlternateServer(address), "")])
+      refuse(message, 300, "Try Alternate", identity, login, [encodeAttribute(DecodedAttr.AlternateServer(address), "")])
     },
   }
 };
 
 /* The IPv4 address relays are advertised at: the configured server IP, else the one PEER reached,
  * unless that is a wildcard or IPv6. */
-let _advertised = fn(config: Config, peer: Peer): ?Bytes {
-  if (let is Bytes as ip = config.serverIp) { return ip; };
+let _advertised = fn(terms: Terms, peer: Peer): ?Bytes {
+  if (let is Bytes as ip = terms.serverIp) { return ip; };
   peer.localIp.len() == 4 && peer.localIp != ANY_V4 ? peer.localIp : null
 };
 
 /* A relay socket on the first free port of the configured range from a random one onwards, and
  * its address as ADVERTISED; null when every port is taken. */
-let _relay = fn(config: Config, advertised: Bytes): ?Tuple<Socket, Address> {
-  let span = config.relayPortMax - config.relayPortMin + 1;
+let _relay = fn(terms: Terms, advertised: Bytes): ?Tuple<Socket, Address> {
+  let span = terms.relayPortMax - terms.relayPortMin + 1;
   let start = match (Random.bytes(2)) { bits[16(value)] => value % span, _ => 0 };
   let tried = 0;
 
   while (tried < span) {
-    let port = config.relayPortMin + (start + tried) % span;
+    let port = terms.relayPortMin + (start + tried) % span;
     let socket = try { Udp.bind("0.0.0.0", port) } catch (_) { null };
     if (let is Socket as bound = socket) { return (bound, Address.V4(port, advertised)); };
     tried++;
@@ -147,96 +177,79 @@ let _relay = fn(config: Config, advertised: Bytes): ?Tuple<Socket, Address> {
   null
 };
 
-/* The expiry that sends SESSION a marker of its own once LIFETIME seconds have passed; null
- * without a session. Its process belongs to the one the session's handlers run in, and ends with
- * it. */
-let _expires = fn(lifetime: I32, ?session: Process<Bytes>): ?Expiry {
-  let owner = match (session) { null => { return null; }, value => value };
-  let marker = "\x00turn-expiry" + Random.bytes(8);
-  let process = Process.spawn<I32>(fn(_: Inbox<I32>) {
-    Process.sleep(lifetime * 1000);
-    owner.send(marker);
-  });
-  { marker, process }
-};
+// When, by Process.now, SECONDS from now will be.
+export let after = fn(seconds: I32): I64 { Process.now() + seconds as I64 * 1000 };
 
-// Stops ALLOCATION's expiry, if it has one.
-let _cancel = fn(allocation: Allocation) {
-  if (let is Expiry as expiry = allocation.expiry) { expiry.process.stop(); };
-};
-
-/* Whether VALUE, a message to the session, is the marker of ALLOCATION's latest expiry, a
- * stopped one's having perhaps been sent before it stopped. */
-export let expired = fn(allocation: Allocation, value: Bytes): Bool {
-  match (allocation.expiry) { null => false, expiry => expiry.marker == value }
-};
-
-// Frees ALLOCATION's relay port, its expiry and its place in its owner's quota.
-export let teardown = fn(allocation: Allocation) {
-  _cancel(allocation);
-  allocation.socket.close();
-  release(allocation.registry, _username(allocation.login));
-};
-
-/* Answers an Allocate from PEER, whose allocation is CURRENT when it has one: a retransmit of the
- * request that made it gets the same reply, and any other request 437. Otherwise it opens a UDP
- * relay, counted against LOGIN's quota. */
-export let allocate = fn(message: Message, peer: Peer, config: Config, identity: Identity, registry: Registry, ?login: Login,
-  ?current: Allocation, ?session: Process<Bytes>): Result {
-  if (let is Allocation as existing = current) {
-    if (existing.allocateTid == message.header.tid) { return Result.Reply(existing.allocateReply, existing); };
-    return Result.Reply(_failure(message, 437, "Allocation Mismatch", identity, login), existing);
-  };
-  let unknown = unknownTypes(message, _unsupported);
-  if (unknown.len() > 0) { return Result.Reply(_unknown(message, unknown, identity, login), null); };
+/* Checks what an Allocate from PEER can be checked for on its own: 420 for attributes this server
+ * does not act on, 400 and 442 for its transport and 440 for its family, signed as LOGIN's
+ * request was. */
+export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Identity, ?login: Login): Check {
+  if (let is Bytes as unknown = refuseUnknown(message, identity, login, _unsupported)) { return Check.Refused(unknown); };
   let transport = _transport(message);
-  if (transport == null) { return Result.Reply(_failure(message, 400, "Bad Request", identity, login), null); };
-  if (transport != 17) { return Result.Reply(_failure(message, 442, "Unsupported Transport Protocol", identity, login), null); };
+  if (transport == null) { return Check.Refused(refuse(message, 400, "Bad Request", identity, login)); };
+  if (transport != 17) { return Check.Refused(refuse(message, 442, "Unsupported Transport Protocol", identity, login)); };
 
-  let advertised = match (_otherFamily(message) ? null : _advertised(config, peer)) {
-    null => { return Result.Reply(_failure(message, 440, "Address Family not Supported", identity, login), null); },
-    ip => ip,
-  };
+  match (_otherFamily(message) ? null : _advertised(terms, peer)) {
+    null => Check.Refused(refuse(message, 440, "Address Family not Supported", identity, login)),
+    ip => Check.Accepted(ip),
+  }
+};
 
-  let username = _username(login);
-  if (!claim(registry, username)) { return Result.Reply(_failure(message, 486, "Allocation Quota Reached", identity, login), null); };
+/* Opens the UDP relay a checked Allocate from PEER asked for, advertised at ADVERTISED and counted
+ * against LOGIN's quota under TOKEN; with an OWNER, REGISTRY finds it by its relay address. The
+ * reply, and the allocation unless the reply is a refusal; freeing TOKEN undoes what either
+ * left behind. */
+export let open = fn(message: Message, peer: Peer, advertised: Bytes, terms: Terms, identity: Identity, registry: Registry,
+  token: Bytes, stream: Bool, ?login: Login, ?owner: Process<Command>): Tuple<Bytes, ?Allocation> {
+  if (!claim(registry, token, _username(login))) { return (refuse(message, 486, "Allocation Quota Reached", identity, login), null); };
 
-  let opened = match (_relay(config, advertised)) {
+  let opened = match (_relay(terms, advertised)) {
     null => {
-      release(registry, username);
-      return Result.Reply(_unavailable(message, config, identity, login), null);
+      free(registry, token);
+      return (_unavailable(message, terms, identity, login), null);
     },
     value => value,
   };
+  if (let is Process<Command> as allocation = owner) { bind(registry, opened.1, allocation, token); };
   let tid = message.header.tid;
-  let lifetime = _lifetime(_requested(message), config);
+  let lifetime = _lifetime(_requested(message), terms);
   let attrs = [encodeAttribute(DecodedAttr.XorRelayedAddress(opened.1), tid),
     encodeAttribute(DecodedAttr.XorMappedAddress(toAddress(peer.ip, peer.port) as Address), tid),
     encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), tid)];
-  let response = _success(message, attrs, identity, login);
-  Result.Reply(response, { socket: opened.0, login, relay: opened.1, allocateTid: tid, allocateReply: response,
-    registry, expiry: _expires(lifetime, session) })
+  let response = succeed(message, attrs, identity, login);
+  (response, {
+    socket: opened.0, relay: opened.1, allocateTid: tid, allocateReply: response, registry, token, terms, identity,
+    client: peer.ip, stream, lapses: after(lifetime), permissions: new HashMap<Bytes, I64>(),
+    channels: new HashMap<I32, Tuple<Address, I64>>(), peers: new HashMap<Address, I32>(),
+    hairpins: new HashMap<Address, Owner>(),
+  })
 };
 
-/* Answers a Refresh of CURRENT: a LIFETIME of zero deletes it, and any other sets how long it
- * has left. */
-export let refresh = fn(message: Message, config: Config, identity: Identity, ?login: Login, ?current: Allocation,
-  ?session: Process<Bytes>): Result {
-  let allocation = match (current) {
-    null => { return Result.Reply(_failure(message, 437, "Allocation Mismatch", identity, login), null); },
-    value => value,
-  };
-  let unknown = unknownTypes(message, _nothing);
-  if (unknown.len() > 0) { return Result.Reply(_unknown(message, unknown, identity, login), allocation); };
+/* Answers another Allocate on ALLOCATION: a retransmit of the request that made it gets the same
+ * reply, and any other 437. */
+export let reallocate = fn(allocation: Allocation, message: Message, ?login: Login): Bytes {
+  allocation.allocateTid == message.header.tid ? allocation.allocateReply
+    : refuse(message, 437, "Allocation Mismatch", allocation.identity, login)
+};
+
+/* Answers a Refresh of ALLOCATION: a LIFETIME of zero deletes it, and any other sets how long it
+ * has left; a family other than the relay's is refused with 443. The reply, and whether the
+ * allocation lives on. */
+export let refresh = fn(allocation: Allocation, message: Message, ?login: Login): Tuple<Bytes, Bool> {
+  let identity = allocation.identity;
+  if (let is Bytes as unknown = refuseUnknown(message, identity, login)) { return (unknown, true); };
+  if (_otherFamily(message)) { return (refuse(message, 443, "Peer Address Family Mismatch", identity, login), true); };
   let requested = _requested(message);
   let tid = message.header.tid;
+  if (requested == 0) { return (succeed(message, [encodeAttribute(DecodedAttr.Lifetime(0), tid)], identity, login), false); };
 
-  if (requested == 0) {
-    teardown(allocation);
-    return Result.Reply(_success(message, [encodeAttribute(DecodedAttr.Lifetime(0), tid)], identity, login), null);
-  };
-  let lifetime = _lifetime(requested, config);
-  _cancel(allocation);
-  allocation.expiry = _expires(lifetime, session);
-  Result.Reply(_success(message, [encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), tid)], identity, login), allocation)
+  let lifetime = _lifetime(requested, allocation.terms);
+  allocation.lapses = after(lifetime);
+  (succeed(message, [encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), tid)], identity, login), true)
+};
+
+// Frees ALLOCATION's relay address and its place in its owner's quota, then its port.
+export let teardown = fn(allocation: Allocation) {
+  free(allocation.registry, allocation.token);
+  allocation.socket.close();
 };

@@ -1,0 +1,18 @@
+package turn;
+
+import type { Address, Message } from packet.Stun;
+import type { Login } from turn.Auth;
+
+// What a client's session is sent by its allocation: DATA for the client, or that it has ended.
+export enum SessionMessage { Reply(data: Bytes); Ended; }
+
+// Where the client's data is relayed: the peer bound to a channel, or a peer named outright.
+export enum Target { Channel(number: I32); Peer(address: Address); }
+
+/* What an allocation is sent: a request from its client with the login it was checked with, data
+ * from the client to relay, or data another of this server's relays, at SOURCE, sent it. */
+export enum Command {
+  Request(message: Message, login: ?Login);
+  Relay(target: Target, data: Bytes);
+  Hairpin(source: Address, data: Bytes);
+}

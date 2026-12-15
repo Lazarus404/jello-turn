@@ -4,28 +4,63 @@ import std.concurrent.Process as Process;
 import type { Inbox, Process, Reply } from std.concurrent.Process;
 import type { HashMap } from std.core.HashMap;
 import { HashMap } from std.core.HashMap;
+import type { Address } from packet.Stun;
+import type { Command } from turn.Session;
 
-enum Request { Claim(username: Bytes, reply: Reply<Bool>); Release(username: Bytes); }
+enum Request {
+  Claim(username: Bytes, token: Bytes, reply: Reply<Bool>);
+  Bind(relay: Address, allocation: Process<Command>, token: Bytes);
+  Free(token: Bytes);
+  Find(relay: Address, reply: Reply<Owner>);
+}
 
-// The cold-path server-wide state: allocations held by each username.
+// The allocation that owns a relay address, if any; a reply cannot be null.
+export enum Owner { Allocation(value: Process<Command>); Nobody; }
+
+/* The server-wide state: allocations held by each username, and the allocation each relay address
+ * belongs to, which traffic between two of this server's relays is handed to. Each allocation's
+ * share of both is kept under the token it was started with, which frees it all at once. */
 export typedef Registry = { let process: Process<Request>; };
 
 export let start = fn(quota: I32): Registry {
   {
     process: Process.spawn<Request>(fn(inbox: Inbox<Request>) {
       let counts = new HashMap<Bytes, I32>();
+      let relays = new HashMap<Address, Tuple<Process<Command>, Bytes>>();
+      let claims = new HashMap<Bytes, Bytes>();
+      let bound = new HashMap<Bytes, Address>();
 
       while (true) {
         match (inbox.receive()) {
-          Claim(username, reply) => {
+          Claim(username, token, reply) => {
             let count = counts.get(username) ?? 0;
             let allowed = quota == 0 || count < quota;
-            if (allowed) { counts.set(username, count + 1); };
+
+            if (allowed) {
+              counts.set(username, count + 1);
+              claims.set(token, username);
+            };
             reply.send(allowed);
           },
-          Release(username) => {
-            let count = counts.get(username) ?? 0;
-            if (count <= 1) { counts.remove(username); } else { counts.set(username, count - 1); };
+          Bind(relay, allocation, token) => {
+            relays.set(relay, (allocation, token));
+            bound.set(token, relay);
+          },
+          // A relay a newer allocation has bound since is left alone.
+          Free(token) => {
+            if (let is Bytes as username = claims.get(token)) {
+              let count = counts.get(username) ?? 0;
+              if (count <= 1) { counts.remove(username); } else { counts.set(username, count - 1); };
+              claims.remove(token);
+            };
+
+            if (let is Address as relay = bound.get(token)) {
+              if (match (relays.get(relay)) { null => false, owner => owner.1 == token }) { relays.remove(relay); };
+              bound.remove(token);
+            };
+          },
+          Find(relay, reply) => {
+            reply.send(match (relays.get(relay)) { null => Owner.Nobody, owner => Owner.Allocation(owner.0) });
           },
         }
       }
@@ -33,14 +68,23 @@ export let start = fn(quota: I32): Registry {
   }
 };
 
-/* Counts an allocation against USERNAME's quota, if it has room; null, for no credentials, is
- * never limited. */
-export let claim = fn(registry: Registry, ?username: Bytes): Bool {
+/* Counts the allocation started with TOKEN against USERNAME's quota, if it has room; null, for no
+ * credentials, is never limited. */
+export let claim = fn(registry: Registry, token: Bytes, ?username: Bytes): Bool {
   if (username == null) { return true; };
-  Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username as Bytes, reply) })
+  Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username as Bytes, token, reply) })
 };
 
-// Frees a place in USERNAME's quota that claim counted.
-export let release = fn(registry: Registry, ?username: Bytes) {
-  if (let is Bytes as name = username) { registry.process.send(Request.Release(name)); };
+// Names ALLOCATION, started with TOKEN, as the owner of RELAY until TOKEN is freed.
+export let bind = fn(registry: Registry, relay: Address, allocation: Process<Command>, token: Bytes) {
+  registry.process.send(Request.Bind(relay, allocation, token));
+};
+
+/* Frees whatever the allocation started with TOKEN claimed or bound, which it may do more than
+ * once. */
+export let free = fn(registry: Registry, token: Bytes) { registry.process.send(Request.Free(token)); };
+
+// The allocation that owns RELAY, when it is one of this server's relay addresses.
+export let find = fn(registry: Registry, relay: Address): Owner {
+  Process.call(registry.process, fn(reply: Reply<Owner>): Request { Request.Find(relay, reply) })
 };

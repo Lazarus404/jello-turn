@@ -29,6 +29,12 @@ export typedef Credentials = {
   let key: Bytes;
 };
 
+// The credentials a request was authenticated with, whose key and integrity kind sign its response.
+export typedef Login = {
+  let credentials: Credentials;
+  let integrity: IntegrityKind;
+};
+
 export enum Verdict {
   // A response to the request is signed with the same key and integrity kind.
   Allowed(credentials: Credentials, integrity: IntegrityKind);

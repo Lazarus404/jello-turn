@@ -23,7 +23,7 @@ export typedef Binding = {
 
 // The addresses a wildcard listener is bound to.
 export let ANY_V4 = Bytes.fromHex("00000000");
-let _ANY_V6 = Bytes.fromHex("00000000000000000000000000000000");
+export let ANY_V6 = Bytes.fromHex("00000000000000000000000000000000");
 
 // The address of the four or sixteen bytes IP at PORT, or null when IP is neither.
 export let toAddress = fn(ip: ?Bytes, port: I32): ?Address {
@@ -40,7 +40,7 @@ export let binding = fn(peer: Peer, identity: Identity): Binding {
 
   let local = if (peer.localIp == ANY_V4) {
     identity.serverIp
-  } else if (peer.localIp == _ANY_V6) {
+  } else if (peer.localIp == ANY_V6) {
     identity.serverIp6
   } else {
     peer.localIp

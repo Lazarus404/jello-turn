@@ -1,0 +1,86 @@
+package turn;
+
+import std.concurrent.Process as Process;
+import std.crypto.Random as Random;
+import type { Inbox, Process } from std.concurrent.Process;
+import std.net.Udp as Udp;
+import type { Login } from turn.Auth;
+import type { Allocation, Terms } from turn.Allocate;
+import { open, reallocate, refresh, teardown } from turn.Allocate;
+import { relay, request, toClient } from turn.Data;
+import type { Registry } from turn.Registry;
+import { free } from turn.Registry;
+import type { Command } from turn.Session;
+import { SessionMessage } from turn.Session;
+import type { Identity } from turn.Stun;
+import { toAddress } from turn.Stun;
+import type { Address, Message } from packet.Stun;
+import type { Peer } from quiver.Sockets;
+
+/* The reply to MESSAGE, a request ALLOCATION's client made with LOGIN, and whether the allocation
+ * lives on after it. */
+let _answer = fn(allocation: Allocation, message: Message, ?login: Login): Tuple<Bytes, Bool> {
+  match (message.header.method) {
+    Allocate => (reallocate(allocation, message, login), true),
+    Refresh => refresh(allocation, message, login),
+    _ => (request(allocation, message, login), true),
+  }
+};
+
+/* Runs ALLOCATION until its lifetime lapses, a Refresh deletes it or its relay fails: it waits on
+ * the relay and its INBOX together, sending SESSION what is for the client. The reply to a
+ * Refresh that deleted it, which is to follow its end. */
+let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<SessionMessage>): ?Bytes {
+  let tell = fn(data: ?Bytes) { if (let is Bytes as reply = data) { session.send(SessionMessage.Reply(reply)); }; };
+
+  while (true) {
+    let left = allocation.lapses - Process.now();
+    if (left <= 0) { return null; };
+
+    match (try { allocation.socket.receiveOrWithin(inbox, 65536, left as I32) } catch (_) { return null; }) {
+      null => null,
+      Datagram(datagram) => {
+        if (let is Address as peer = toAddress(Udp.ipOf(datagram.address), Udp.portOf(datagram.address))) {
+          tell(toClient(allocation, peer, datagram.data));
+        };
+      },
+      Message(Request(message, login)) => {
+        let (reply, alive) = _answer(allocation, message, login);
+        if (!alive) { return reply; };
+        tell(reply);
+      },
+      Message(Relay(target, data)) => relay(allocation, target, data),
+      Message(Hairpin(source, data)) => tell(toClient(allocation, source, data)),
+      Unreachable(_) => null,
+    };
+  }
+};
+
+/* Starts the allocation a checked Allocate, MESSAGE, from PEER asks for, advertised at ADVERTISED
+ * and made with LOGIN. It answers SESSION with every reply its client is sent, and with Ended once
+ * it has ended, however it does, having freed what it held; a last reply, refusing it or to the
+ * Refresh that deleted it, follows Ended, so that the session has forgotten it before the client
+ * can ask again. STREAM is whether the client is reached over a stream. */
+export let start = fn(message: Message, peer: Peer, advertised: Bytes, terms: Terms, identity: Identity, registry: Registry,
+  stream: Bool, session: Process<SessionMessage>, ?login: Login): Process<Command> {
+  Process.spawn<Command>(fn(inbox: Inbox<Command>) {
+    let token = Random.bytes(8);
+    let opened: ?Allocation = null;
+    let last: ?Bytes = null;
+    Process.onExit(fn() {
+      match (opened) { null => free(registry, token), allocation => teardown(allocation) };
+      session.send(SessionMessage.Ended);
+      if (let is Bytes as reply = last) { session.send(SessionMessage.Reply(reply)); };
+    });
+
+    let (reply, allocation) = open(message, peer, advertised, terms, identity, registry, token, stream, login, Process.self(inbox));
+    opened = allocation;
+
+    if (let is Allocation as running = allocation) {
+      session.send(SessionMessage.Reply(reply));
+      last = _serve(running, inbox, session);
+    } else {
+      last = reply;
+    };
+  })
+};
