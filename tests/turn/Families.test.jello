@@ -8,7 +8,8 @@ import type { Config } from turn.Config;
 import { parse, Transport } from turn.Config;
 import type { Allocation, Relay } from turn.Allocate;
 import { check, open, refresh, teardown, termsOf } from turn.Allocate;
-import { ipOf, portOf } from turn.Data;
+import { ipOf, portOf, relay, request, sendOf, unreachable } from turn.Data;
+import { Command, Target } from turn.Session;
 import { listen } from turn.Listen;
 import type { Registry } from turn.Registry;
 import { find, start } from turn.Registry;
@@ -289,6 +290,14 @@ let _free = fn(port: I32): Bool {
   } catch (_) { false }
 };
 
+// Whether a socket can be bound to PORT in IPv6, which it can unless something holds it.
+let _free6 = fn(port: I32): Bool {
+  try {
+    Udp.bind("::", port).close();
+    true
+  } catch (_) { false }
+};
+
 // The port after an even one is held for the token, which outlasts the allocation and is used once.
 let testReservation = fn(t: Test) {
   let config = _config("", 51350, 51359);
@@ -386,5 +395,89 @@ let testReservationLive = fn(t: Test) {
   T.equal(t, portOf(_relayed(claimed)[0]), port + 1);
   open.stop();
   socket.close();
+  null
+};
+
+let _dontFragment = DecodedAttr.Value(Attr.DontFragment(""));
+
+// An Allocate with DONT-FRAGMENT has the bit set on its relays for good.
+let testDontFragmentAllocate = fn(t: Test) {
+  let (reply, allocation) = _allocate([_dontFragment], client, _config(""));
+  T.equal(t, reply.header.class, Class.Success);
+  T.equal(t, ((allocation as Allocation).dontFragment, (allocation as Allocation).marked), (true, true));
+  teardown(allocation as Allocation);
+
+  let (plain, other) = _allocate([], client, _config(""));
+  T.equal(t, ((other as Allocation).dontFragment, (other as Allocation).marked), (false, false));
+  teardown(other as Allocation);
+  null
+};
+
+let _sendIndication = fn(attrs: Array<DecodedAttr>): Message { decoded(_indication(Method.Send, attrs, [Attr.Data("x")])) };
+
+/* A Send indication's DONT-FRAGMENT is for that datagram only, unless the allocation asked for
+ * it throughout. */
+let testDontFragmentSend = fn(t: Test) {
+  let peer = Udp.bind("127.0.0.1", 0);
+  let at = Address.V4(peer.port(), Bytes.fromHex("7f000001"));
+  let target = fn(command: ?Command): Target { match (command) { Relay(target, _) => target, _ => { throw "not a relay"; } } };
+
+  T.equal(t, target(sendOf(_sendIndication([DecodedAttr.XorPeerAddress(at), _dontFragment]))), Target.Peer(at, true));
+  T.equal(t, target(sendOf(_sendIndication([DecodedAttr.XorPeerAddress(at)]))), Target.Peer(at, false));
+
+  for (always in [false, true]) {
+    let config = _config("");
+    let (_, allocation) = _allocate(always ? [_dontFragment] : [], client, config);
+    let held = allocation as Allocation;
+    T.equal(t, decoded(request(held, decoded(_encoded(Method.CreatePerm, [DecodedAttr.XorPeerAddress(at)])), login)).header.class, Class.Success);
+
+    for ((flag, marked) in [(true, true), (false, always), (true, true)]) {
+      relay(held, Target.Peer(at, flag), "datagram");
+      T.equal(t, held.marked, marked);
+      T.equal(t, match (peer.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data }, "datagram");
+    }
+    teardown(held);
+  }
+  peer.close();
+  null
+};
+
+// An ICMP error for a permitted peer is a Data indication with ICMP and no data.
+let testUnreachable = fn(t: Test) {
+  let (_, allocation) = _allocate([], client, _config(""));
+  let held = allocation as Allocation;
+  let at = Address.V4(6000, Bytes.fromHex("0a000001"));
+  T.isNull(t, unreachable(held, at, 3, 4));
+  request(held, decoded(_encoded(Method.CreatePerm, [DecodedAttr.XorPeerAddress(at)])), login);
+
+  let message = decoded(unreachable(held, at, 3, 4));
+  T.equal(t, (message.header.class, message.header.method), (Class.Indication, Method.Data));
+  T.equal(t, message.first(fn(value: DecodedAttr): Bool { if (let XorPeerAddress(_) = value) { true } else { false } }), DecodedAttr.XorPeerAddress(at));
+  T.equal(t, message.first(fn(value: DecodedAttr): Bool { if (let Icmp(_, _, _) = value) { true } else { false } }), DecodedAttr.Icmp(3, 4, 0));
+  T.isNull(t, message.attrs.first(fn(attr: Attr): Bool { if (let Data(_) = attr) { true } else { false } }));
+  teardown(held);
+  null
+};
+
+/* A relay whose socket cannot set the bit is refused with 420 naming DONT-FRAGMENT, leaving its
+ * port
+ * free; the IPv6 socket is one that cannot on some platforms. */
+let testDontFragmentUnsupported = fn(t: Test) {
+  let probe = Udp.bind("::", 0);
+  let supported = probe.dontFragment(true);
+  probe.close();
+
+  let config = _config("", 51400, 51400);
+  let (reply, allocation) = _allocate([DecodedAttr.RequestedAddressFamily(2), _dontFragment], v6client, config);
+
+  if (supported) {
+    T.equal(t, reply.header.class, Class.Success);
+    teardown(allocation as Allocation);
+  } else {
+    T.equal(t, codeOf(reply), 420);
+    T.equal(t, reply.first(fn(value: DecodedAttr): Bool { if (let UnknownAttributes(_) = value) { true } else { false } }), DecodedAttr.UnknownAttributes([0x1A]));
+    T.isNull(t, allocation);
+    T.equal(t, _free6(51400), true);
+  };
   null
 };

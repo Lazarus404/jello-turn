@@ -65,6 +65,8 @@ export typedef Allocation = {
   let identity: Identity;
   let client: Bytes;
   let stream: Bool;
+  let dontFragment: Bool;
+  let marked: Bool;
   let lapses: I64;
   let permissions: HashMap<Bytes, I64>;
   let channels: HashMap<I32, Tuple<Address, I64>>;
@@ -84,16 +86,21 @@ export typedef Want = {
 export enum Port { Any; Even(reserve: Bool); Reserved(token: Bytes); }
 
 /* The relays an Allocate asked for: the families to open them in, and whether both were asked for,
- * in which case one that cannot be opened is reported in the reply and the other still is; and
- * the port they are opened on. */
+ * in which case one that cannot be opened is reported in the reply and the other still is; the
+ * port they are opened on; and whether everything sent from them is to have the don't-fragment
+ * bit set. */
 export typedef Plan = {
   let wants: Array<Want>;
   let dual: Bool;
   let port: Port;
+  let dontFragment: Bool;
 };
 
 // Whether an Allocate may go ahead, and the relays it asked for when it may.
 export enum Check { Refused(reply: Bytes); Accepted(plan: Plan); }
+
+// The type of DONT-FRAGMENT, which a server that cannot set the bit answers with 420.
+let _DONT_FRAGMENT = 0x1A;
 
 // The values of REQUESTED-ADDRESS-FAMILY and ADDITIONAL-ADDRESS-FAMILY.
 let _IPV4 = 1;
@@ -130,17 +137,12 @@ let _transport = fn(message: Message): ?I32 {
 
 let _username = fn(?login: Login): ?Bytes { match (login) { null => null, value => value.credentials.username } };
 
-// The Allocate attributes this server does not act on, which it answers with 420.
-let _unsupported = fn(attr: Attr): Bool {
-  match (attr) { DontFragment(_) => true, _ => false }
-};
-
 let _nothing = fn(_: Attr): Bool { false };
 
-/* The 420 naming the attributes of MESSAGE this server does not understand, or that UNSUPPORTED
- * marks, signed as LOGIN's request was; null when there are none. */
-export let refuseUnknown = fn(message: Message, identity: Identity, ?login: Login, ?unsupported: (Attr) -> Bool): ?Bytes {
-  let unknown = unknownTypes(message, unsupported ?? _nothing);
+/* The 420 naming the attributes of MESSAGE this server does not understand, signed as LOGIN's
+ * request was; null when there are none. */
+export let refuseUnknown = fn(message: Message, identity: Identity, ?login: Login): ?Bytes {
+  let unknown = unknownTypes(message, _nothing);
   if (unknown.len() == 0) { return null; };
   refuse(message, 420, "Unknown Attribute", identity, login, [encodeAttribute(DecodedAttr.UnknownAttributes(unknown), message.header.tid)])
 };
@@ -159,6 +161,11 @@ let _additionalFamily = fn(message: Message): ?I32 {
     AdditionalAddressFamily(family) => family,
     _ => null,
   }
+};
+
+// Whether MESSAGE has DONT-FRAGMENT.
+export let asksDontFragment = fn(message: Message): Bool {
+  message.attrs.first(fn(attr: Attr): Bool { if (let DontFragment(_) = attr) { true } else { false } }) != null
 };
 
 // Whether MESSAGE's EVEN-PORT asks to reserve the next port, or null when it has none.
@@ -275,7 +282,7 @@ export let after = fn(seconds: I32): I64 { Process.now() + seconds as I64 * 1000
  * attributes that cannot go together and 440 for a family it has no address in, signed as
  * LOGIN's request was. */
 export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Identity, ?login: Login): Check {
-  if (let is Bytes as unknown = refuseUnknown(message, identity, login, _unsupported)) { return Check.Refused(unknown); };
+  if (let is Bytes as unknown = refuseUnknown(message, identity, login)) { return Check.Refused(unknown); };
   let transport = _transport(message);
   if (transport == null) { return Check.Refused(refuse(message, 400, "Bad Request", identity, login)); };
   if (transport != 17) { return Check.Refused(refuse(message, 442, "Unsupported Transport Protocol", identity, login)); };
@@ -307,7 +314,7 @@ export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Iden
     return Check.Refused(refuse(message, 440, "Address Family not Supported", identity, login));
   };
   let port = match (token) { null => match (even) { null => Port.Any, reserve => Port.Even(reserve) }, value => Port.Reserved(value) };
-  Check.Accepted({ wants, dual: additional != null, port })
+  Check.Accepted({ wants, dual: additional != null, port, dontFragment: asksDontFragment(message) })
 };
 
 /* The relay PORT says in the family V6 selects, advertised at ADVERTISED, and with an even port
@@ -333,12 +340,20 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
   let relays = Array.new<Relay>(0);
   let errors = Array.new<Attr>(0);
   let reservation: ?Bytes = null;
+  let unsupported = false;
 
   for (want in plan.wants) {
     let family = want.v6 ? _IPV6 : _IPV4;
     let opened = match (want.advertised) { null => null, ip => _opened(plan.port, terms, registry, want.v6, ip) };
 
     if (let is Tuple<Relay, ?Socket> as found = opened) {
+      if (plan.dontFragment && !found.0.socket.dontFragment(true)) {
+        found.0.socket.close();
+        if (let is Socket as next = found.1) { next.close(); };
+        unsupported = true;
+        continue;
+      };
+      found.0.socket.reportUnreachable(true);
       relays.push(found.0);
 
       if (let is Socket as next = found.1) {
@@ -351,6 +366,12 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
       errors.push(encodeAttribute(DecodedAttr.AddressErrorCode(family, code.0, code.1), tid));
     };
   }
+
+  if (unsupported) {
+    free(registry, token);
+    for (relay in relays) { relay.socket.close(); }
+    return (refuse(message, 420, "Unknown Attribute", identity, login, [encodeAttribute(DecodedAttr.UnknownAttributes([_DONT_FRAGMENT]), tid)]), null);
+  };
 
   if (relays.len() == 0) {
     free(registry, token);
@@ -369,7 +390,7 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
   let response = succeed(message, attrs, identity, login);
   (response, {
     relays, allocateTid: tid, allocateReply: response, registry, token, terms, identity,
-    client: peer.ip, stream, lapses: after(lifetime), permissions: new HashMap<Bytes, I64>(),
+    client: peer.ip, stream, dontFragment: plan.dontFragment, marked: plan.dontFragment, lapses: after(lifetime), permissions: new HashMap<Bytes, I64>(),
     channels: new HashMap<I32, Tuple<Address, I64>>(), peers: new HashMap<Address, I32>(),
     hairpins: new HashMap<Address, Owner>(),
   })

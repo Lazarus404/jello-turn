@@ -7,7 +7,7 @@ import std.net.Ip as Ip;
 import std.concurrent.Process as Process;
 import type { Login } from turn.Auth;
 import type { Allocation, Relay, Terms } from turn.Allocate;
-import { after, isV6, refuse, refuseUnknown, relayIn, succeed } from turn.Allocate;
+import { after, asksDontFragment, isV6, refuse, refuseUnknown, relayIn, succeed } from turn.Allocate;
 import { find, Owner } from turn.Registry;
 import { Command, Target } from turn.Session;
 import type { Identity } from turn.Stun;
@@ -184,19 +184,49 @@ let _deliver = fn(allocation: Allocation, peer: Address, data: Bytes) {
 };
 
 /* What a Send indication asks to be relayed, as a command for the allocation: its DATA to its
- * XOR-PEER-ADDRESS; null when it lacks either. */
+ * XOR-PEER-ADDRESS, with the don't-fragment bit set if it has DONT-FRAGMENT; null when it lacks
+ * either. */
 export let sendOf = fn(message: Message): ?Command {
   let peers = _peers(message);
   let data = message.attrs.first(fn(attr: Attr): Bool { if (let Data(_) = attr) { true } else { false } });
 
-  match (data) { Data(value) => peers.len() > 0 ? Command.Relay(Target.Peer(peers[0]), value) : null, _ => null }
+  match (data) {
+    Data(value) => peers.len() > 0 ? Command.Relay(Target.Peer(peers[0], asksDontFragment(message)), value) : null,
+    _ => null,
+  }
+};
+
+/* Has ALLOCATION's relays set the don't-fragment bit on what they send when ON, which it always
+ * is for an allocation that asked for it, and not when not, if they are not already so. */
+let _mark = fn(allocation: Allocation, on: Bool) {
+  let wanted = on || allocation.dontFragment;
+
+  if (wanted != allocation.marked) {
+    for (out in allocation.relays) { out.socket.dontFragment(wanted); }
+    allocation.marked = wanted;
+  };
 };
 
 /* Relays DATA from ALLOCATION's client to TARGET's peer, silently dropping it when the channel is
  * unbound or the peer has no permission. */
 export let relay = fn(allocation: Allocation, target: Target, data: Bytes) {
-  let peer = match (target) { Channel(number) => channelPeer(allocation, number), Peer(address) => address };
-  if (let is Address as to = peer) { if (permitted(allocation, to)) { _deliver(allocation, to, data); }; };
+  let (peer, dontFragment) = match (target) { Channel(number) => (channelPeer(allocation, number), false), Peer(address, flag) => (address, flag) };
+
+  if (let is Address as to = peer) {
+    if (permitted(allocation, to)) {
+      _mark(allocation, dontFragment);
+      _deliver(allocation, to, data);
+    };
+  };
+};
+
+/* The Data indication that tells ALLOCATION's client an ICMP error of KIND and CODE came back for
+ * what it sent PEER; null, dropping it, when the peer has no permission. */
+export let unreachable = fn(allocation: Allocation, peer: Address, kind: I32, code: I32): ?Bytes {
+  if (!permitted(allocation, peer)) { return null; };
+  let tid = Random.bytes(12);
+  encodeMessage({ method: Method.Data, class: Class.Indication, length: 0, tid, rest: "", classicCookie: null },
+    [encodeAttribute(DecodedAttr.XorPeerAddress(peer), tid), encodeAttribute(DecodedAttr.Icmp(kind, code, 0), tid)], null)
 };
 
 /* What ALLOCATION's client is sent for DATA from PEER: ChannelData, padded on a stream, when the

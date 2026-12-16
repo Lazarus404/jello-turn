@@ -10,7 +10,7 @@ import type { Source } from std.net.Wait;
 import type { Login } from turn.Auth;
 import type { Allocation, Plan, Relay, Terms } from turn.Allocate;
 import { open, reallocate, refresh, teardown } from turn.Allocate;
-import { relay, request, toClient } from turn.Data;
+import { relay, request, toClient, unreachable } from turn.Data;
 import type { Registry } from turn.Registry;
 import { free } from turn.Registry;
 import type { Command } from turn.Session;
@@ -31,7 +31,8 @@ let _answer = fn(allocation: Allocation, message: Message, ?login: Login): Tuple
 };
 
 /* Runs ALLOCATION until its lifetime lapses, a Refresh deletes it or a relay fails: it waits on
- * its relays and its INBOX together, sending SESSION what is for the client. The reply to a
+ * its relays and its INBOX together, sending SESSION what is for the client, which includes an
+ * ICMP error for what a relay sent where the platform reports them. The reply to a
  * Refresh that deleted it, which is to follow its end. */
 let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<SessionMessage>): ?Bytes {
   let sources = allocation.relays.map(fn(relay: Relay): Source { Wait.udp(relay.socket) });
@@ -59,7 +60,11 @@ let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<
       },
       Message(Relay(target, data)) => relay(allocation, target, data),
       Message(Hairpin(source, data)) => tell(toClient(allocation, source, data)),
-      Unreachable(_) => null,
+      Unreachable(error) => {
+        if (let is Address as peer = toAddress(Udp.ipOf(error.address), Udp.portOf(error.address))) {
+          tell(unreachable(allocation, peer, error.kind, error.code));
+        };
+      },
     };
   }
 };
