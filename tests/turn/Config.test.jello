@@ -54,6 +54,8 @@ let testParse = fn(t: Test) {
   T.isTrue(t, _has(config, Transport.Udp, false, "192.0.2.1", 3478));
   T.isTrue(t, _has(config, Transport.Tcp, true, "2001:db8::1", 5349));
   T.equal(t, (config.certificates as Certificates).key, "k.pem");
+  T.equal(t, (config.certificates as Certificates).watchMs, 60000);
+  T.equal(t, (parse("certificates:\n  cert: c.pem\n  key: k.pem\n  watch_ms: 250\n").certificates as Certificates).watchMs, 250);
   T.equal(t, (config.users[0].name, config.users[0].password), ("alice", "secret"));
   T.equal(t, (config.sharedSecret, config.accessTokenKey, config.serverName), ("shared", "token", "test-turn"));
   T.equal(t, config.quota, 10);
@@ -159,6 +161,7 @@ let testRejects = fn(t: Test) {
   _throws(t, "listeners: [3]\n", "listener must be a map");
   _throws(t, "certificates: 3\n", "certificates must be a map");
   _throws(t, "certificates:\n  cert: c.pem\n", "certificates.key is required");
+  _throws(t, "certificates:\n  cert: c.pem\n  key: k.pem\n  watch_ms: 0\n", "certificates.watch_ms must be 1 through 2147483647");
   _throws(t, "users:\n  - name: alice\n", "user.password is required");
   _throws(t, "users:\n  - {name: alice, password: a}\n  - {name: alice, password: b}\n", "user alice is listed twice");
   _throws(t, "rate_limit:\n  max: 5\n", "rate_limit.window is required");

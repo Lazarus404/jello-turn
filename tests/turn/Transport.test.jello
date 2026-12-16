@@ -1,0 +1,150 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.net.Dtls as Dtls;
+import std.net.Tcp as Tcp;
+import type { Stream } from std.net.Tcp;
+import std.net.Tls as Tls;
+import std.net.Udp as Udp;
+import type { Socket } from std.net.Udp;
+import { Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, Message, Method } from packet.Stun;
+import { parse, Transport } from turn.Config;
+import { client, codeOf, decoded, identity, readMessage, start } from turn.Client;
+import type { Running, Secure } from turn.Listen;
+import { listen } from turn.Listen;
+import { start as startRegistry } from turn.Registry;
+import { cert, key, renewedCert, renewedKey } from turn.Pems;
+
+let tid = Bytes.fromHex("b7e7a701bc34d686fa87dfae");
+
+let _request = fn(method: Method, attrs: Array<DecodedAttr>): Bytes {
+  encodeMessage({ method, class: Class.Request, length: 0, tid, rest: "", classicCookie: null },
+    attrs.map(fn(value: DecodedAttr): Attr { encodeAttribute(value, tid) }), null) as Bytes
+};
+
+let binding = _request(Method.Binding, []);
+let tcpAllocate = _request(Method.Allocate, [DecodedAttr.RequestedTransport(6)]);
+
+let _secure = fn(certificate: Bytes, secret: Bytes): Secure { { tls: Tls.server(certificate, secret), dtls: Dtls.server(certificate, secret) } };
+
+// A secure listener of TRANSPORT, needing no credentials, whose certificate is the first.
+let _serve = fn(transport: Transport, host: Bytes): Running {
+  listen({ transport, secure: true, host, port: 0 }, parse("relay_port_min: 51200\nrelay_port_max: 51209\n"), identity, null,
+    startRegistry(0), _secure(cert, key))
+};
+
+// A TLS client that trusts TRUSTED, or null when its handshake fails.
+let _tls = fn(port: I32, trusted: Bytes): ?Stream {
+  try {
+    match (Tcp.connectWithin("127.0.0.1", port, 5000)) {
+      null => null,
+      stream => Tls.secureClientWithin(stream, Tls.client(trusted), "localhost", 5000),
+    }
+  } catch (_) { null }
+};
+
+// A DTLS client that trusts TRUSTED, or null when its handshake fails.
+let _dtls = fn(port: I32, trusted: Bytes): ?Socket {
+  try { Dtls.connectWithin("localhost", port, Dtls.client(trusted), 5000) } catch (_) { null }
+};
+
+// The reply to RAW over STREAM.
+let _overTls = fn(stream: Stream, raw: Bytes): Message {
+  stream.write(raw);
+  decoded(readMessage(stream, 2000))
+};
+
+// The reply to RAW over SOCKET.
+let _overDtls = fn(socket: Socket, raw: Bytes): Message {
+  socket.send(raw);
+  decoded(match (socket.receiveWithin(2048, 2000)) { null => null, record => record.data })
+};
+
+// Whether a TLS client that trusts TRUSTED is answered.
+let _tlsAnswers = fn(port: I32, trusted: Bytes): Bool {
+  match (_tls(port, trusted)) {
+    null => false,
+    stream => {
+      let answered = _overTls(stream, binding).header.class == Class.Success;
+      stream.close();
+      answered
+    },
+  }
+};
+
+// Whether a DTLS client that trusts TRUSTED is answered.
+let _dtlsAnswers = fn(port: I32, trusted: Bytes): Bool {
+  match (_dtls(port, trusted)) {
+    null => false,
+    socket => {
+      let answered = _overDtls(socket, binding).header.class == Class.Success;
+      socket.close();
+      answered
+    },
+  }
+};
+
+let testTls = fn(t: Test) {
+  let open = _serve(Transport.Tcp, "127.0.0.1");
+  let stream = _tls(open.port, cert) as Stream;
+  let reply = _overTls(stream, binding);
+  T.equal(t, (reply.header.class, reply.header.method), (Class.Success, Method.Binding));
+
+  // A TCP relay is not offered over TLS, and the connection carries on.
+  T.equal(t, codeOf(_overTls(stream, tcpAllocate)), 442);
+  T.equal(t, _overTls(stream, binding).header.class, Class.Success);
+  stream.close();
+  open.stop();
+  null
+};
+
+let testDtls = fn(t: Test) {
+  let open = _serve(Transport.Udp, "localhost");
+  let socket = _dtls(open.port, cert) as Socket;
+  let reply = _overDtls(socket, binding);
+  T.equal(t, (reply.header.class, reply.header.method), (Class.Success, Method.Binding));
+  T.equal(t, codeOf(_overDtls(socket, tcpAllocate)), 442);
+  T.equal(t, _overDtls(socket, binding).header.class, Class.Success);
+  socket.close();
+  open.stop();
+  null
+};
+
+/* A listener given new certificates serves the clients that come after with them, and leaves the
+ * connected as they are. */
+let testReconfigureTls = fn(t: Test) {
+  let open = _serve(Transport.Tcp, "127.0.0.1");
+  let old = _tls(open.port, cert) as Stream;
+  T.equal(t, _tlsAnswers(open.port, renewedCert), false);
+  T.equal(t, open.reconfigure(_secure(renewedCert, renewedKey)), true);
+  T.isTrue(t, _tlsAnswers(open.port, renewedCert));
+  T.equal(t, _tlsAnswers(open.port, cert), false);
+  T.equal(t, _overTls(old, binding).header.class, Class.Success);
+  old.close();
+  open.stop();
+  null
+};
+
+let testReconfigureDtls = fn(t: Test) {
+  let open = _serve(Transport.Udp, "localhost");
+  let old = _dtls(open.port, cert) as Socket;
+  T.equal(t, _dtlsAnswers(open.port, renewedCert), false);
+  T.equal(t, open.reconfigure(_secure(renewedCert, renewedKey)), true);
+  T.isTrue(t, _dtlsAnswers(open.port, renewedCert));
+  T.equal(t, _dtlsAnswers(open.port, cert), false);
+  T.equal(t, _overDtls(old, binding).header.class, Class.Success);
+  old.close();
+  open.stop();
+  null
+};
+
+// A listener without TLS has no certificates to take.
+let testReconfigurePlain = fn(t: Test) {
+  for (transport in [Transport.Udp, Transport.Tcp]) {
+    let open = start(transport, "127.0.0.1");
+    T.equal(t, open.reconfigure(_secure(renewedCert, renewedKey)), false);
+    open.stop();
+  }
+  null
+};

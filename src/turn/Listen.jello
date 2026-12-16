@@ -32,11 +32,14 @@ export typedef Secure = {
   let dtls: DtlsConfig;
 };
 
-// A listener that is serving: the port it is bound to, a wait for it to end, and a way to stop it.
+/* A listener that is serving: the port it is bound to, a wait for it to end, a way to stop it,
+ * and a way to give it new certificates, for the clients it accepts from then on, which a plain
+ * listener has no use for and says so. */
 export typedef Running = {
   let port: I32;
   let join: () -> Exit;
   let stop: () -> Bool;
+  let reconfigure: (Secure) -> Bool;
 };
 
 /* What a TURN listener is sent: STUN or ChannelData. A stream frames both with frameLength, and
@@ -130,8 +133,14 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
   }
 };
 
-let _running<C> = fn(server: Server<C>): Running {
-  { port: server.listeningPort, join: fn(): Exit { server.process.join() }, stop: fn(): Bool { server.stop() } }
+/* SERVER as a Running, which reconfigures it with the config PICK takes from the secure configs,
+ * or,
+ * with none, not at all. */
+let _running<C> = fn(server: Server<C>, ?pick: (Secure) -> C): Running {
+  {
+    port: server.listeningPort, join: fn(): Exit { server.process.join() }, stop: fn(): Bool { server.stop() },
+    reconfigure: fn(secure: Secure): Bool { if (let is ((Secure) -> C) as take = pick) { server.reconfigure(take(secure)) } else { false } },
+  }
 };
 
 // Starts serving LISTENER; a secure one needs SECURE. Without AUTH no request needs credentials.
@@ -141,7 +150,11 @@ export let listen = fn(listener: Listener, config: Config, identity: Identity, a
   let (host, port) = (listener.host, listener.port);
 
   match (listener.transport) {
-    Udp => listener.secure ? _running(serveDtls(host, port, service, (secure as Secure).dtls)) : _running(serveUdp(host, port, service)),
-    Tcp => _running(serveTcp(host, port, service, listener.secure ? (secure as Secure).tls : null)),
+    Udp => listener.secure
+      ? _running(serveDtls(host, port, service, (secure as Secure).dtls), fn(value: Secure): DtlsConfig { value.dtls })
+      : _running(serveUdp(host, port, service)),
+    Tcp => listener.secure
+      ? _running(serveTcp(host, port, service, (secure as Secure).tls), fn(value: Secure): TlsConfig { value.tls })
+      : _running(serveTcp(host, port, service)),
   }
 };

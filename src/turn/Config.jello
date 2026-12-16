@@ -18,6 +18,8 @@ export typedef Listener = {
 export typedef Certificates = {
   let cert: Bytes;
   let key: Bytes;
+  // How often, in milliseconds, the files are read for a renewal.
+  let watchMs: I32;
 };
 
 export typedef User = {
@@ -170,7 +172,10 @@ export let parse = fn(text: Bytes): Config {
   let document = Yaml.parse(text);
   let root = _isMap(document == Yaml.Null ? Yaml.Map([]) : document, "root");
   let certificates = _section(root, "certificates", fn(map: Yaml): Certificates {
-    { cert: _string(map, "certificates.", "cert", null), key: _string(map, "certificates.", "key", null) }
+    {
+      cert: _string(map, "certificates.", "cert", null), key: _string(map, "certificates.", "key", null),
+      watchMs: _positive(map, "certificates.", "watch_ms", 60000),
+    }
   });
   let listeners = _get(root, "listeners") == null ? _defaultListeners(certificates != null) : _list(root, "listeners", "listener", _listener);
 

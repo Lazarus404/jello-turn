@@ -3,12 +3,10 @@ package turn;
 import std.concurrent.Supervisor as Supervisor;
 import type { Child } from std.concurrent.Supervisor;
 import { Restart, Strategy } from std.concurrent.Supervisor;
-import std.net.Dtls as Dtls;
-import std.net.Tls as Tls;
-import { readText, writeText } from std.io.File;
+import { writeText } from std.io.File;
 import type { Certificates, Config, Listener } from turn.Config;
 import { loadConfig } from turn.Config;
-import type { Secure } from turn.Listen;
+import { secured, watch } from turn.Certs;
 import { listen } from turn.Listen;
 import type { Identity } from turn.Stun;
 import type { Auth } from turn.Auth;
@@ -21,42 +19,49 @@ let _exit = fn(message: Bytes) {
   System.exit(2);
 };
 
-// Serves LISTENER until its server's process ends, which then ends this one.
-let _run = fn(listener: Listener, config: Config, identity: Identity, auth: ?Auth, registry: Registry, secure: ?Secure) {
+/* Serves LISTENER until its server's process ends, which then ends this one. A secure listener
+ * reads its certificates as it starts, so that one restarted after a renewal serves the new, and
+ * watches them for a renewal while it runs. */
+let _run = fn(listener: Listener, config: Config, identity: Identity, auth: ?Auth, registry: Registry) {
   let kind = match (listener.transport) { Udp => "udp", Tcp => "tcp" };
-  let running = listen(listener, config, identity, auth, registry, secure);
+  let files = config.certificates;
+  let running = listen(listener, config, identity, auth, registry, listener.secure ? secured(files as Certificates) : null);
   let label = `${listener.secure ? "secure " : ""}${kind} ${listener.host}:${running.port}`;
+
+  if (let is Certificates as certs = files) {
+    if (listener.secure) {
+      watch(certs, certs.watchMs, fn() {
+        let reloaded = try { running.reconfigure(secured(certs)) } catch (_) { false };
+        writeText("/dev/stderr", `jello-turn certificates ${reloaded ? "reloaded" : "could not be reloaded"} on ${label}\n`);
+      });
+    };
+  };
   writeText("/dev/stderr", `jello-turn listening ${label}\n`);
   throw `listener ${label} ended: ${running.join()}`;
 };
 
-// The TLS and DTLS configs every secure listener shares, given certificates.
-let _secure = fn(config: Config): ?Secure {
-  if (let is Certificates as certs = config.certificates) {
-    let cert = readText(certs.cert);
-    let key = readText(certs.key);
-    { tls: Tls.server(cert, key), dtls: Dtls.server(cert, key) }
-  } else { null }
-};
-
-let _start = fn(config: Config, secure: ?Secure) {
+let _start = fn(config: Config) {
   let identity: Identity = { software: config.serverName, serverIp: config.serverIp, serverIp6: config.serverIp6 };
   let open = config.users.len() == 0 && config.sharedSecret == "";
   let auth = open ? null : start(config.realm, config.users, config.sharedSecret, identity);
   let registry = startRegistry(config.quota);
   let children = config.listeners.map(fn(listener: Listener): Child {
-    new Child("listener", fn() { _run(listener, config, identity, auth, registry, secure); }, Restart.Permanent)
+    new Child("listener", fn() { _run(listener, config, identity, auth, registry); }, Restart.Permanent)
   });
   _exit(`jello-turn stopped: ${Supervisor.start(Strategy.OneForOne, children, 10, 60000).join()}`);
 };
 
 if (System.args.len() != 1) { _exit("usage: turn <config.yaml>"); };
 
-let (config, secure) = try {
+let config = try {
   let config = loadConfig(List.head(System.args));
-  (config, _secure(config))
+
+  /* The certificates are checked here, so that a bad pair stops the server before any listener
+   * starts. */
+  if (let is Certificates as certs = config.certificates) { secured(certs); };
+  config
 } catch (e) {
   _exit(e is Bytes ? e as Bytes : Std.string(e));
   throw e;
 };
-_start(config, secure);
+_start(config);
