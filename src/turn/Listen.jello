@@ -3,7 +3,7 @@ package turn;
 import type { Exit, Process } from std.concurrent.Process;
 import type { Config as DtlsConfig } from std.net.Dtls;
 import type { Config as TlsConfig } from std.net.Tls;
-import type { Peer, Server, Service, Session } from quiver.Sockets;
+import type { Arrival, Peer, Server, Service, Session } from quiver.Sockets;
 import { Action } from quiver.Sockets;
 import { serveDtls } from quiver.Dtls;
 import { serveTcp } from quiver.Tcp;
@@ -62,6 +62,9 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
       let replies = binding(peer, identity);
       let allocation: ?Process<Command> = null;
       let owner: ?Login = null;
+      // What the client's latest datagram arrived with.
+      let ttl = -1;
+      let tos = -1;
 
       // The reply to MESSAGE, a request for an allocation, unless its allocation is to answer it.
       let answer = fn(message: Message): Action {
@@ -95,7 +98,7 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
         packet: fn(packet: Packet): Action {
           let message = match (packet) {
             Channel(data) => {
-              if (let is Process<Command> as current = allocation) { current.send(Command.Relay(Target.Channel(data.channel), data.data)); };
+              if (let is Process<Command> as current = allocation) { current.send(Command.Relay(Target.Channel(data.channel), data.data, ttl, tos)); };
               return Action.Continue;
             },
             Stun(stun) => {
@@ -107,7 +110,7 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
 
           if (class == Class.Indication && method == Method.Send) {
             if (let is Process<Command> as current = allocation) {
-              if (let is Command as command = sendOf(message)) { current.send(command); };
+              if (let is Command as command = sendOf(message, ttl, tos)) { current.send(command); };
             };
             return Action.Continue;
           };
@@ -128,6 +131,10 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
         close: fn() { if (let is Process<Command> as current = allocation) { current.stop(); }; },
         // A session with an allocation lasts as long as the allocation, however quiet its peer.
         holds: fn(): Bool { allocation != null },
+        arrived: fn(arrival: Arrival) {
+          ttl = arrival.ttl;
+          tos = arrival.tos;
+        },
       }
     },
   }

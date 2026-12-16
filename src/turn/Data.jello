@@ -184,14 +184,14 @@ let _deliver = fn(allocation: Allocation, peer: Address, data: Bytes) {
 };
 
 /* What a Send indication asks to be relayed, as a command for the allocation: its DATA to its
- * XOR-PEER-ADDRESS, with the don't-fragment bit set if it has DONT-FRAGMENT; null when it lacks
- * either. */
-export let sendOf = fn(message: Message): ?Command {
+ * XOR-PEER-ADDRESS, with the don't-fragment bit set if it has DONT-FRAGMENT, and with the TTL and
+ * TOS its datagram arrived with; null when it lacks either. */
+export let sendOf = fn(message: Message, ttl: I32, tos: I32): ?Command {
   let peers = _peers(message);
   let data = message.attrs.first(fn(attr: Attr): Bool { if (let Data(_) = attr) { true } else { false } });
 
   match (data) {
-    Data(value) => peers.len() > 0 ? Command.Relay(Target.Peer(peers[0], asksDontFragment(message)), value) : null,
+    Data(value) => peers.len() > 0 ? Command.Relay(Target.Peer(peers[0], asksDontFragment(message)), value, ttl, tos) : null,
     _ => null,
   }
 };
@@ -207,26 +207,49 @@ let _mark = fn(allocation: Allocation, on: Bool) {
   };
 };
 
+/* Gives what leaves ALLOCATION's relay facing PEER the client's TTL less one, at least 1, and its
+ * TOS, when the client and PEER are in different families and the client's datagram had them, so
+ * that a path of the one family keeps the other's priority and reach. Sets only what changed. */
+let _carry = fn(allocation: Allocation, peer: Address, ttl: I32, tos: I32) {
+  if (ttl < 0 || tos < 0 || (allocation.client.len() == 16) == isV6(peer)) { return; };
+
+  if (let is Relay as out = relayIn(allocation, isV6(peer))) {
+    let hops = ttl > 1 ? ttl - 1 : 1;
+
+    if (hops != allocation.hops) {
+      out.socket.hopLimit(hops);
+      allocation.hops = hops;
+    };
+
+    if (tos != allocation.tclass) {
+      out.socket.trafficClass(tos);
+      allocation.tclass = tos;
+    };
+  };
+};
+
 /* Relays DATA from ALLOCATION's client to TARGET's peer, silently dropping it when the channel is
- * unbound or the peer has no permission. */
-export let relay = fn(allocation: Allocation, target: Target, data: Bytes) {
+ * unbound or the peer has no permission. TTL and TOS are those its datagram arrived with. */
+export let relay = fn(allocation: Allocation, target: Target, data: Bytes, ttl: I32, tos: I32) {
   let (peer, dontFragment) = match (target) { Channel(number) => (channelPeer(allocation, number), false), Peer(address, flag) => (address, flag) };
 
   if (let is Address as to = peer) {
     if (permitted(allocation, to)) {
       _mark(allocation, dontFragment);
+      _carry(allocation, to, ttl, tos);
       _deliver(allocation, to, data);
     };
   };
 };
 
 /* The Data indication that tells ALLOCATION's client an ICMP error of KIND and CODE came back for
- * what it sent PEER; null, dropping it, when the peer has no permission. */
-export let unreachable = fn(allocation: Allocation, peer: Address, kind: I32, code: I32): ?Bytes {
+ * what it sent PEER, with the path's MTU DATA when it has one; null, dropping it, when the peer has
+ * no permission. */
+export let unreachable = fn(allocation: Allocation, peer: Address, kind: I32, code: I32, data: I32): ?Bytes {
   if (!permitted(allocation, peer)) { return null; };
   let tid = Random.bytes(12);
   encodeMessage({ method: Method.Data, class: Class.Indication, length: 0, tid, rest: "", classicCookie: null },
-    [encodeAttribute(DecodedAttr.XorPeerAddress(peer), tid), encodeAttribute(DecodedAttr.Icmp(kind, code, 0), tid)], null)
+    [encodeAttribute(DecodedAttr.XorPeerAddress(peer), tid), encodeAttribute(DecodedAttr.Icmp(kind, code, data), tid)], null)
 };
 
 /* What ALLOCATION's client is sent for DATA from PEER: ChannelData, padded on a stream, when the

@@ -137,7 +137,7 @@ let _heard = fn(socket: Socket): ?Bytes {
 
 // Relays what a Send indication with ATTRS asks ALLOCATION to, if it asks anything.
 let _send = fn(allocation: Allocation, attrs: Array<DecodedAttr>) {
-  match (sendOf(decoded(_encoded(Class.Indication, Method.Send, attrs)))) { Relay(target, data) => relay(allocation, target, data), _ => null };
+  match (sendOf(decoded(_encoded(Class.Indication, Method.Send, attrs)), -1, -1)) { Relay(target, data, ttl, tos) => relay(allocation, target, data, ttl, tos), _ => null };
 };
 
 let testDataPlane = fn(t: Test) {
@@ -154,14 +154,14 @@ let testDataPlane = fn(t: Test) {
   T.isNull(t, _heard(peer));
   _send(allocation, [DecodedAttr.XorPeerAddress(address), data]);
   T.equal(t, _heard(peer), "out");
-  relay(allocation, Target.Channel(0x4000), "early");
+  relay(allocation, Target.Channel(0x4000), "early", -1, -1);
   T.isNull(t, _heard(peer));
 
   _ask(t, allocation, config, Method.ChannelBind, _bind(0x4000, address));
-  relay(allocation, Target.Channel(0x4000), "bound");
+  relay(allocation, Target.Channel(0x4000), "bound", -1, -1);
   T.equal(t, _heard(peer), "bound");
   Process.sleep(1100);
-  relay(allocation, Target.Channel(0x4000), "lapsed");
+  relay(allocation, Target.Channel(0x4000), "lapsed", -1, -1);
   T.isNull(t, _heard(peer));
   peer.close();
   teardown(allocation);

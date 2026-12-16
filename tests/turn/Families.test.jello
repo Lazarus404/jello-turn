@@ -4,6 +4,7 @@ import type { Test } from std.testing;
 import std.testing as T;
 import std.crypto.Random as Random;
 import std.net.Udp as Udp;
+import type { Datagram, Socket } from std.net.Udp;
 import type { Config } from turn.Config;
 import { parse, Transport } from turn.Config;
 import type { Allocation, Relay } from turn.Allocate;
@@ -420,10 +421,10 @@ let _sendIndication = fn(attrs: Array<DecodedAttr>): Message { decoded(_indicati
 let testDontFragmentSend = fn(t: Test) {
   let peer = Udp.bind("127.0.0.1", 0);
   let at = Address.V4(peer.port(), Bytes.fromHex("7f000001"));
-  let target = fn(command: ?Command): Target { match (command) { Relay(target, _) => target, _ => { throw "not a relay"; } } };
+  let target = fn(command: ?Command): Target { match (command) { Relay(target, _, _, _) => target, _ => { throw "not a relay"; } } };
 
-  T.equal(t, target(sendOf(_sendIndication([DecodedAttr.XorPeerAddress(at), _dontFragment]))), Target.Peer(at, true));
-  T.equal(t, target(sendOf(_sendIndication([DecodedAttr.XorPeerAddress(at)]))), Target.Peer(at, false));
+  T.equal(t, target(sendOf(_sendIndication([DecodedAttr.XorPeerAddress(at), _dontFragment]), -1, -1)), Target.Peer(at, true));
+  T.equal(t, target(sendOf(_sendIndication([DecodedAttr.XorPeerAddress(at)]), -1, -1)), Target.Peer(at, false));
 
   for (always in [false, true]) {
     let config = _config("");
@@ -432,7 +433,7 @@ let testDontFragmentSend = fn(t: Test) {
     T.equal(t, decoded(request(held, decoded(_encoded(Method.CreatePerm, [DecodedAttr.XorPeerAddress(at)])), login)).header.class, Class.Success);
 
     for ((flag, marked) in [(true, true), (false, always), (true, true)]) {
-      relay(held, Target.Peer(at, flag), "datagram");
+      relay(held, Target.Peer(at, flag), "datagram", -1, -1);
       T.equal(t, held.marked, marked);
       T.equal(t, match (peer.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data }, "datagram");
     }
@@ -442,19 +443,82 @@ let testDontFragmentSend = fn(t: Test) {
   null
 };
 
-// An ICMP error for a permitted peer is a Data indication with ICMP and no data.
+/* An ICMP error for a permitted peer is a Data indication with ICMP, carrying the path's MTU,
+ * and no data. */
 let testUnreachable = fn(t: Test) {
   let (_, allocation) = _allocate([], client, _config(""));
   let held = allocation as Allocation;
   let at = Address.V4(6000, Bytes.fromHex("0a000001"));
-  T.isNull(t, unreachable(held, at, 3, 4));
+  T.isNull(t, unreachable(held, at, 3, 4, 0));
   request(held, decoded(_encoded(Method.CreatePerm, [DecodedAttr.XorPeerAddress(at)])), login);
 
-  let message = decoded(unreachable(held, at, 3, 4));
+  let message = decoded(unreachable(held, at, 3, 4, 1400));
   T.equal(t, (message.header.class, message.header.method), (Class.Indication, Method.Data));
   T.equal(t, message.first(fn(value: DecodedAttr): Bool { if (let XorPeerAddress(_) = value) { true } else { false } }), DecodedAttr.XorPeerAddress(at));
-  T.equal(t, message.first(fn(value: DecodedAttr): Bool { if (let Icmp(_, _, _) = value) { true } else { false } }), DecodedAttr.Icmp(3, 4, 0));
+  T.equal(t, message.first(fn(value: DecodedAttr): Bool { if (let Icmp(_, _, _) = value) { true } else { false } }), DecodedAttr.Icmp(3, 4, 1400));
   T.isNull(t, message.attrs.first(fn(attr: Attr): Bool { if (let Data(_) = attr) { true } else { false } }));
+  teardown(held);
+  null
+};
+
+/* A client in one family has its datagram's TTL less one and its TOS put on what is relayed to a
+ * peer
+ * in the other, and not on what is relayed to a peer in its own. */
+let testCarriedHeaders = fn(t: Test) {
+  let config = _config("server_ip: 127.0.0.1\nserver_ip6: ::1\n", 51350, 51359);
+  let open = listen({ transport: Transport.Udp, secure: false, host: "127.0.0.1", port: 0 }, config, identity, null, start(0), null);
+  let socket = Udp.bind("127.0.0.1", 0);
+
+  let ask = fn(method: Method, attrs: Array<DecodedAttr>): Message {
+    socket.sendToHost(_encoded(method, attrs), "127.0.0.1", open.port);
+    decoded(match (socket.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data })
+  };
+
+  let send = fn(address: Address, data: Bytes) {
+    socket.sendToHost(_indication(Method.Send, [DecodedAttr.XorPeerAddress(address)], [Attr.Data(data)]), "127.0.0.1", open.port);
+  };
+
+  let heard = fn(peer: Socket): Tuple<I32, I32> {
+    match (peer.receiveWithin(2048, 2000)) { null => (-2, -2), datagram => (datagram.ttl, datagram.tos) }
+  };
+
+  ask(Method.Allocate, [DecodedAttr.RequestedTransport(17), DecodedAttr.AdditionalAddressFamily(2)]);
+  let (peer4, peer6) = (Udp.bind("127.0.0.1", 0), Udp.bind("::1", 0));
+  T.isTrue(t, peer4.reportHeaders(true));
+  T.isTrue(t, peer6.reportHeaders(true));
+  let (at4, at6) = (Address.V4(peer4.port(), Bytes.fromHex("7f000001")), Address.V6(peer6.port(), loopback6));
+  ask(Method.CreatePerm, [DecodedAttr.XorPeerAddress(at4), DecodedAttr.XorPeerAddress(at6)]);
+
+  T.isTrue(t, socket.hopLimit(20));
+  T.isTrue(t, socket.trafficClass(0x28));
+  // The same family keeps the relay's own values.
+  send(at4, "four");
+  let (ttl, tos) = heard(peer4);
+  T.isTrue(t, ttl != 19 && ttl != 1);
+  T.equal(t, tos, 0);
+  send(at6, "six");
+  T.equal(t, heard(peer6), (19, 0x28));
+  // A client that has changed what it sends has it carried at once; a TTL of 1 stays 1.
+  T.isTrue(t, socket.hopLimit(1));
+  send(at6, "again");
+  T.equal(t, heard(peer6), (1, 0x28));
+  open.stop();
+  for (each in [socket, peer4, peer6]) { each.close(); }
+  null
+};
+
+// A datagram that arrived without a TTL or TOS, as a stream's never does, leaves the relay's own.
+let testCarriedNothing = fn(t: Test) {
+  let (_, allocation) = _allocate([DecodedAttr.AdditionalAddressFamily(2)], client, _config("server_ip: 127.0.0.1\nserver_ip6: ::1\n", 51360, 51369));
+  let held = allocation as Allocation;
+  let peer = Udp.bind("::1", 0);
+  let at = Address.V6(peer.port(), loopback6);
+  T.isTrue(t, peer.reportHeaders(true));
+  request(held, decoded(_encoded(Method.CreatePerm, [DecodedAttr.XorPeerAddress(at)])), login);
+  relay(held, Target.Peer(at, false), "x", -1, -1);
+  T.isTrue(t, (peer.receiveWithin(2048, 2000) as Datagram).ttl > 1);
+  T.equal(t, (held.hops, held.tclass), (-1, -1));
+  peer.close();
   teardown(held);
   null
 };

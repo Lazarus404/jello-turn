@@ -58,11 +58,11 @@ let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<
         if (!alive) { return reply; };
         tell(reply);
       },
-      Message(Relay(target, data)) => relay(allocation, target, data),
+      Message(Relay(target, data, ttl, tos)) => relay(allocation, target, data, ttl, tos),
       Message(Hairpin(source, data)) => tell(toClient(allocation, source, data)),
       Unreachable(error) => {
         if (let is Address as peer = toAddress(Udp.ipOf(error.address), Udp.portOf(error.address))) {
-          tell(unreachable(allocation, peer, error.kind, error.code));
+          tell(unreachable(allocation, peer, error.kind, error.code, error.data));
         };
       },
     };

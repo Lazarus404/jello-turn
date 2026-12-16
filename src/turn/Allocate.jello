@@ -54,7 +54,9 @@ export typedef Relay = {
  * their addresses and its place in its owner's quota. Permissions map a peer IP, and channels a
  * number, to when they lapse; peers mirror channels, mapping an address back to its channel;
  * hairpins map a peer at a relay's own IP to the allocation, if any, that owns it. CLIENT is the
- * client's IP, and STREAM whether it is reached over a stream, which pads ChannelData. */
+ * client's IP, and STREAM whether it is reached over a stream, which pads ChannelData. HOPS and
+ * TCLASS are the hop limit and traffic class last set on the relay that faces the other family
+ * from the client, -1 before any. */
 export typedef Allocation = {
   let relays: Array<Relay>;
   let allocateTid: Bytes;
@@ -67,6 +69,8 @@ export typedef Allocation = {
   let stream: Bool;
   let dontFragment: Bool;
   let marked: Bool;
+  let hops: I32;
+  let tclass: I32;
   let lapses: I64;
   let permissions: HashMap<Bytes, I64>;
   let channels: HashMap<I32, Tuple<Address, I64>>;
@@ -390,7 +394,7 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
   let response = succeed(message, attrs, identity, login);
   (response, {
     relays, allocateTid: tid, allocateReply: response, registry, token, terms, identity,
-    client: peer.ip, stream, dontFragment: plan.dontFragment, marked: plan.dontFragment, lapses: after(lifetime), permissions: new HashMap<Bytes, I64>(),
+    client: peer.ip, stream, dontFragment: plan.dontFragment, marked: plan.dontFragment, hops: -1, tclass: -1, lapses: after(lifetime), permissions: new HashMap<Bytes, I64>(),
     channels: new HashMap<I32, Tuple<Address, I64>>(), peers: new HashMap<Address, I32>(),
     hairpins: new HashMap<Address, Owner>(),
   })
