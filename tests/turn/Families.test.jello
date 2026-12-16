@@ -10,6 +10,7 @@ import type { Allocation, Relay } from turn.Allocate;
 import { check, open, refresh, teardown, termsOf } from turn.Allocate;
 import { ipOf, portOf } from turn.Data;
 import { listen } from turn.Listen;
+import type { Registry } from turn.Registry;
 import { find, start } from turn.Registry;
 import type { Inbox, Process } from std.concurrent.Process;
 import std.concurrent.Process as Process;
@@ -36,14 +37,14 @@ let _encoded = fn(method: Method, attrs: Array<DecodedAttr>): Bytes {
 /* The reply to an Allocate with ATTRS, which the client reached the server as AT, and the
  * allocation
  * it leaves. */
-let _allocate = fn(attrs: Array<DecodedAttr>, at: Peer, config: Config): Tuple<Message, ?Allocation> {
+let _allocate = fn(attrs: Array<DecodedAttr>, at: Peer, config: Config, ?registry: Registry): Tuple<Message, ?Allocation> {
   let message = decoded(_encoded(Method.Allocate, [DecodedAttr.RequestedTransport(17)].appendFrom(attrs, 0)));
   let terms = termsOf(config);
 
   match (check(message, at, terms, identity, login)) {
     Refused(reply) => (decoded(reply), null),
     Accepted(plan) => {
-      let (reply, allocation) = open(message, at, plan, terms, identity, start(0), Random.bytes(8), false, login);
+      let (reply, allocation) = open(message, at, plan, terms, identity, registry ?? start(0), Random.bytes(8), false, login);
       (decoded(reply), allocation)
     },
   }
@@ -240,5 +241,150 @@ let testRegistryRelays = fn(t: Test) {
   teardown(allocation);
   T.equal(t, allocation.relays.map(fn(relay: Relay): Bool { owned(relay.address) }), [false, false]);
   owner.stop();
+  null
+};
+
+// MESSAGE's RESERVATION-TOKEN, or null when it has none.
+let _reservation = fn(message: Message): ?Bytes {
+  match (message.attrs.first(fn(attr: Attr): Bool { if (let ReservationToken(_) = attr) { true } else { false } })) {
+    ReservationToken(value) => value,
+    _ => null,
+  }
+};
+
+// An even port, in the range, whatever the family; none is reserved unless asked.
+let testEvenPort = fn(t: Test) {
+  let config = _config("", 51340, 51349);
+
+  for (v6 in [false, true]) {
+    for (reserve in [false, false, false, true]) {
+      let (reply, allocation) = _allocate([DecodedAttr.EvenPort(reserve), DecodedAttr.RequestedAddressFamily(v6 ? 2 : 1)],
+        v6 ? v6client : client, config);
+      let port = portOf(_relayed(reply)[0]);
+      T.equal(t, reply.header.class, Class.Success);
+      T.equal(t, port % 2, 0);
+      T.isTrue(t, port >= 51340 && port <= 51349);
+
+      match (_reservation(reply)) {
+        null => T.equal(t, reserve, false),
+        token => {
+          T.equal(t, reserve, true);
+          T.equal(t, (token as Bytes).len(), 8);
+          T.isTrue(t, port < 51349);
+        },
+      };
+      teardown(allocation as Allocation);
+    }
+  }
+  null
+};
+
+let _claim = fn(token: Bytes): Array<DecodedAttr> { [DecodedAttr.Value(Attr.ReservationToken(token))] };
+
+// Whether a socket can be bound to PORT, which it can unless something holds it.
+let _free = fn(port: I32): Bool {
+  try {
+    Udp.bind("0.0.0.0", port).close();
+    true
+  } catch (_) { false }
+};
+
+// The port after an even one is held for the token, which outlasts the allocation and is used once.
+let testReservation = fn(t: Test) {
+  let config = _config("", 51350, 51359);
+  let registry = start(0);
+  let (reply, first) = _allocate([DecodedAttr.EvenPort(true)], client, config, registry);
+  let (port, token) = (portOf(_relayed(reply)[0]), _reservation(reply) as Bytes);
+  T.equal(t, _free(port + 1), false);
+  teardown(first as Allocation);
+  T.equal(t, _free(port), true);
+  T.equal(t, _free(port + 1), false);
+
+  let (claimed, second) = _allocate(_claim(token), client, config, registry);
+  T.equal(t, claimed.header.class, Class.Success);
+  T.equal(t, portOf(_relayed(claimed)[0]), port + 1);
+  T.isNull(t, _reservation(claimed));
+  T.equal(t, codeOf(_allocate(_claim(token), client, config, registry).0), 508);
+  teardown(second as Allocation);
+  T.equal(t, _free(port + 1), true);
+  null
+};
+
+let testReservationRefused = fn(t: Test) {
+  let config = _config("server_ip: 192.0.2.7\nserver_ip6: 2001:db8::7\nalternate_server: {host: 192.0.2.9, port: 3478}\n", 51360, 51369);
+  let token = "12345678";
+  let refused = fn(attrs: Array<DecodedAttr>, code: I32) { T.equal(t, codeOf(_allocate(attrs, client, config).0), code); };
+
+  refused([DecodedAttr.EvenPort(false)].appendFrom(_claim(token), 0), 400);
+  refused([DecodedAttr.EvenPort(true), DecodedAttr.AdditionalAddressFamily(2)], 400);
+  refused([DecodedAttr.AdditionalAddressFamily(2)].appendFrom(_claim(token), 0), 400);
+  refused(_claim("1234"), 400);
+
+  // A token nobody holds is 508, not a redirect.
+  refused(_claim(token), 508);
+
+  let (dual, allocation) = _allocate([DecodedAttr.EvenPort(false), DecodedAttr.AdditionalAddressFamily(2)], client, config);
+  T.equal(t, _relayed(dual).map(fn(address: Address): I32 { portOf(address) % 2 }), [0, 0]);
+  teardown(allocation as Allocation);
+
+  // A token held in one family cannot be claimed in the other, and is still held for its own.
+  let registry = start(0);
+  let (held, first) = _allocate([DecodedAttr.EvenPort(true)], client, config, registry);
+  let held4 = _reservation(held) as Bytes;
+  T.equal(t, codeOf(_allocate(_claim(held4).appendFrom([DecodedAttr.RequestedAddressFamily(2)], 0), client, config, registry).0), 508);
+  let (claimed, second) = _allocate(_claim(held4), client, config, registry);
+  T.equal(t, claimed.header.class, Class.Success);
+  teardown(first as Allocation);
+  teardown(second as Allocation);
+  null
+};
+
+/* No pair of ports to reserve in a range that has no even port with one after it is 508, though
+ * a lone even port serves. */
+let testEvenPortExhausted = fn(t: Test) {
+  let (lone, a) = _allocate([DecodedAttr.EvenPort(false)], client, _config("", 51371, 51372));
+  T.equal(t, portOf(_relayed(lone)[0]), 51372);
+  teardown(a as Allocation);
+  T.equal(t, codeOf(_allocate([DecodedAttr.EvenPort(true)], client, _config("", 51371, 51372)).0), 508);
+  T.equal(t, codeOf(_allocate([DecodedAttr.EvenPort(false)], client, _config("", 51371, 51371)).0), 508);
+  null
+};
+
+// A reservation not claimed within its hold is released.
+let testReservationExpires = fn(t: Test) {
+  let config = _config("", 51380, 51389);
+  let registry = start(0, 100);
+  let (reply, allocation) = _allocate([DecodedAttr.EvenPort(true)], client, config, registry);
+  let port = portOf(_relayed(reply)[0]);
+  teardown(allocation as Allocation);
+  T.equal(t, _free(port + 1), false);
+  Process.sleep(300);
+  T.equal(t, _free(port + 1), true);
+  T.equal(t, codeOf(_allocate(_claim(_reservation(reply) as Bytes), client, config, registry).0), 508);
+  null
+};
+
+// A reserved port outlives the allocation process that opened it, and a new client can claim it.
+let testReservationLive = fn(t: Test) {
+  let open = listen({ transport: Transport.Udp, secure: false, host: "127.0.0.1", port: 0 }, _config("server_ip: 127.0.0.1\n", 51390, 51399),
+    identity, null, start(0), null);
+  let socket = Udp.bind("127.0.0.1", 0);
+
+  let ask = fn(method: Method, attrs: Array<DecodedAttr>): Message {
+    socket.sendToHost(_encoded(method, attrs), "127.0.0.1", open.port);
+    decoded(match (socket.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data })
+  };
+
+  let reply = ask(Method.Allocate, [DecodedAttr.RequestedTransport(17), DecodedAttr.EvenPort(true)]);
+  let (port, token) = (portOf(_relayed(reply)[0]), _reservation(reply) as Bytes);
+  T.equal(t, ask(Method.Refresh, [DecodedAttr.Lifetime(0)]).header.class, Class.Success);
+  Process.sleep(100);
+  T.equal(t, _free(port), true);
+  T.equal(t, _free(port + 1), false);
+
+  let claimed = ask(Method.Allocate, [DecodedAttr.RequestedTransport(17), DecodedAttr.Value(Attr.ReservationToken(token))]);
+  T.equal(t, portOf(_relayed(claimed)[0]), port + 1);
+  open.stop();
+  socket.close();
   null
 };

@@ -4,6 +4,7 @@ import std.concurrent.Process as Process;
 import type { Inbox, Process, Reply } from std.concurrent.Process;
 import type { HashMap } from std.core.HashMap;
 import { HashMap } from std.core.HashMap;
+import type { Socket } from std.net.Udp;
 import type { Address } from packet.Stun;
 import type { Command } from turn.Session;
 
@@ -12,26 +13,59 @@ enum Request {
   Bind(relay: Address, allocation: Process<Command>, token: Bytes);
   Free(token: Bytes);
   Find(relay: Address, reply: Reply<Owner>);
+  Reserve(token: Bytes, socket: Socket, v6: Bool);
+  Take(token: Bytes, v6: Bool, reply: Reply<Held>);
 }
+
+// A held port's socket, if any; a reply cannot be null.
+export enum Held { Socket(socket: Socket); Nothing; }
+
+// A reserved port: its socket, the family it is in and when the hold ends.
+typedef Reservation = {
+  let socket: Socket;
+  let v6: Bool;
+  let ends: I64;
+};
 
 // The allocation that owns a relay address, if any; a reply cannot be null.
 export enum Owner { Allocation(value: Process<Command>); Nobody; }
 
 /* The server-wide state: allocations held by each username, and the allocation each relay address
  * belongs to, which traffic between two of this server's relays is handed to. Each allocation's
- * share of both is kept under the token it was started with, which frees it all at once. */
+ * share of both is kept under the token it was started with, which frees it all at once. It also
+ * holds the ports EVEN-PORT reserves, each for HOLD milliseconds or until it is taken, whichever is
+ * first. */
 export typedef Registry = { let process: Process<Request>; };
 
-export let start = fn(quota: I32): Registry {
+export let start = fn(quota: I32, hold: I32 = 30000): Registry {
   {
     process: Process.spawn<Request>(fn(inbox: Inbox<Request>) {
       let counts = new HashMap<Bytes, I32>();
       let relays = new HashMap<Address, Tuple<Process<Command>, Bytes>>();
       let claims = new HashMap<Bytes, Bytes>();
       let bound = new HashMap<Bytes, Array<Address>>();
+      let reserved = new HashMap<Bytes, Reservation>();
 
       while (true) {
-        match (inbox.receive()) {
+        // Closes the holds that have ended, and finds how long until the next does.
+        let now = Process.now();
+        let wait = -1;
+
+        if (reserved.size() > 0) {
+          for (token in reserved.keys()) {
+            let held = reserved.get(token) as Reservation;
+
+            if (held.ends <= now) {
+              held.socket.close();
+              reserved.remove(token);
+            } else if (wait < 0 || held.ends - now < wait as I64) {
+              wait = (held.ends - now) as I32;
+            };
+          }
+        };
+
+        match (match (wait) { -1 => inbox.receive(), ms => inbox.receiveWithin(ms) }) {
+          null => null,
           Claim(username, token, reply) => {
             let count = counts.get(username) ?? 0;
             let allowed = quota == 0 || count < quota;
@@ -64,6 +98,18 @@ export let start = fn(quota: I32): Registry {
           Find(relay, reply) => {
             reply.send(match (relays.get(relay)) { null => Owner.Nobody, owner => Owner.Allocation(owner.0) });
           },
+          Reserve(token, socket, v6) => reserved.set(token, { socket, v6, ends: Process.now() + hold as I64 }),
+          // A port in the other family is left held for a client that asks in its own.
+          Take(token, v6, reply) => {
+            let held = reserved.get(token);
+
+            if (held != null && (held as Reservation).v6 == v6) {
+              reserved.remove(token);
+              reply.send(Held.Socket((held as Reservation).socket));
+            } else {
+              reply.send(Held.Nothing);
+            };
+          },
         }
       }
     }),
@@ -90,4 +136,14 @@ export let free = fn(registry: Registry, token: Bytes) { registry.process.send(R
 // The allocation that owns RELAY, when it is one of this server's relay addresses.
 export let find = fn(registry: Registry, relay: Address): Owner {
   Process.call(registry.process, fn(reply: Reply<Owner>): Request { Request.Find(relay, reply) })
+};
+
+// Holds SOCKET, bound to the port after an even relay's, for a client to ask for with TOKEN.
+export let reserve = fn(registry: Registry, token: Bytes, socket: Socket, v6: Bool) {
+  registry.process.send(Request.Reserve(token, socket, v6));
+};
+
+// The socket held for TOKEN, in the IPv6 family when V6, which is then no longer held.
+export let take = fn(registry: Registry, token: Bytes, v6: Bool): Held {
+  Process.call(registry.process, fn(reply: Reply<Held>): Request { Request.Take(token, v6, reply) })
 };

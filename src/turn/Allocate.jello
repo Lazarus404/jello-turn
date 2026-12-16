@@ -13,7 +13,7 @@ import type { Config, Endpoint, Listener } from turn.Config;
 import type { Peer } from quiver.Sockets;
 import type { Registry } from turn.Registry;
 import type { Owner } from turn.Registry;
-import { bind, claim, free } from turn.Registry;
+import { bind, claim, free, reserve, take } from turn.Registry;
 import type { Command } from turn.Session;
 import type { Identity } from turn.Stun;
 import { ANY_V4, ANY_V6, failure, toAddress, unknownTypes } from turn.Stun;
@@ -79,11 +79,17 @@ export typedef Want = {
   let advertised: ?Bytes;
 };
 
+/* Which port a relay is opened on: any, an even one, with the odd one after it held for a later
+ * Allocate when RESERVE, or the held one a RESERVATION-TOKEN names. */
+export enum Port { Any; Even(reserve: Bool); Reserved(token: Bytes); }
+
 /* The relays an Allocate asked for: the families to open them in, and whether both were asked for,
- * in which case one that cannot be opened is reported in the reply and the other still is. */
+ * in which case one that cannot be opened is reported in the reply and the other still is; and
+ * the port they are opened on. */
 export typedef Plan = {
   let wants: Array<Want>;
   let dual: Bool;
+  let port: Port;
 };
 
 // Whether an Allocate may go ahead, and the relays it asked for when it may.
@@ -126,7 +132,7 @@ let _username = fn(?login: Login): ?Bytes { match (login) { null => null, value 
 
 // The Allocate attributes this server does not act on, which it answers with 420.
 let _unsupported = fn(attr: Attr): Bool {
-  match (attr) { DontFragment(_) => true, EvenPort(_) => true, ReservationToken(_) => true, _ => false }
+  match (attr) { DontFragment(_) => true, _ => false }
 };
 
 let _nothing = fn(_: Attr): Bool { false };
@@ -151,6 +157,22 @@ let _requestedFamily = fn(message: Message): ?I32 {
 let _additionalFamily = fn(message: Message): ?I32 {
   match (message.first(fn(value: DecodedAttr): Bool { if (let AdditionalAddressFamily(_) = value) { true } else { false } })) {
     AdditionalAddressFamily(family) => family,
+    _ => null,
+  }
+};
+
+// Whether MESSAGE's EVEN-PORT asks to reserve the next port, or null when it has none.
+let _evenPort = fn(message: Message): ?Bool {
+  match (message.first(fn(value: DecodedAttr): Bool { if (let EvenPort(_) = value) { true } else { false } })) {
+    EvenPort(reserve) => reserve,
+    _ => null,
+  }
+};
+
+// MESSAGE's RESERVATION-TOKEN, or null when it has none.
+let _token = fn(message: Message): ?Bytes {
+  match (message.attrs.first(fn(attr: Attr): Bool { if (let ReservationToken(_) = attr) { true } else { false } })) {
+    ReservationToken(value) => value,
     _ => null,
   }
 };
@@ -200,6 +222,14 @@ let _advertised = fn(terms: Terms, peer: Peer, v6: Bool): ?Bytes {
   peer.localIp.len() == length && peer.localIp != wildcard ? peer.localIp : null
 };
 
+// A relay in the IPv6 family when V6, else IPv4, on PORT, or null when it is taken.
+let _bound = fn(v6: Bool, port: I32): ?Socket { try { Udp.bind(v6 ? "::" : "0.0.0.0", port) } catch (_) { null } };
+
+// The relay SOCKET is, advertised at ADVERTISED.
+let _relayOn = fn(socket: Socket, v6: Bool, advertised: Bytes): Relay {
+  { socket, address: v6 ? Address.V6(socket.port(), advertised) : Address.V4(socket.port(), advertised) }
+};
+
 /* A relay socket on the first free port of the configured range from a random one onwards, in the
  * IPv6 family when V6, and its address as ADVERTISED; null when every port is taken. */
 let _relay = fn(terms: Terms, v6: Bool, advertised: Bytes): ?Relay {
@@ -208,9 +238,30 @@ let _relay = fn(terms: Terms, v6: Bool, advertised: Bytes): ?Relay {
   let tried = 0;
 
   while (tried < span) {
-    let port = terms.relayPortMin + (start + tried) % span;
-    let socket = try { Udp.bind(v6 ? "::" : "0.0.0.0", port) } catch (_) { null };
-    if (let is Socket as bound = socket) { return { socket: bound, address: v6 ? Address.V6(port, advertised) : Address.V4(port, advertised) }; };
+    if (let is Socket as bound = _bound(v6, terms.relayPortMin + (start + tried) % span)) { return _relayOn(bound, v6, advertised); };
+    tried++;
+  }
+  null
+};
+
+/* As _relay on an even port, and with RESERVE the socket on the port after it as well, which
+ * both must be free; null when no even port is. */
+let _even = fn(terms: Terms, v6: Bool, advertised: Bytes, reserve: Bool): ?Tuple<Relay, ?Socket> {
+  let first = terms.relayPortMin + terms.relayPortMin % 2;
+  let last = terms.relayPortMax - (reserve ? 1 : 0);
+  let count = last < first ? 0 : (last - first) / 2 + 1;
+  let start = match (Random.bytes(2)) { bits[16(value)] => count > 0 ? value % count : 0, _ => 0 };
+  let tried = 0;
+
+  while (tried < count) {
+    let port = first + 2 * ((start + tried) % count);
+
+    if (let is Socket as bound = _bound(v6, port)) {
+      if (!reserve) { return (_relayOn(bound, v6, advertised), null); };
+
+      if (let is Socket as next = _bound(v6, port + 1)) { return (_relayOn(bound, v6, advertised), next); };
+      bound.close();
+    };
     tried++;
   }
   null
@@ -220,8 +271,9 @@ let _relay = fn(terms: Terms, v6: Bool, advertised: Bytes): ?Relay {
 export let after = fn(seconds: I32): I64 { Process.now() + seconds as I64 * 1000 };
 
 /* Checks what an Allocate from PEER can be checked for on its own: 420 for attributes this server
- * does not act on, 400 and 442 for its transport, 400 for family attributes that cannot go
- * together and 440 for a family it has no address in, signed as LOGIN's request was. */
+ * does not act on, 400 and 442 for its transport, 400 for family, EVEN-PORT and RESERVATION-TOKEN
+ * attributes that cannot go together and 440 for a family it has no address in, signed as
+ * LOGIN's request was. */
 export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Identity, ?login: Login): Check {
   if (let is Bytes as unknown = refuseUnknown(message, identity, login, _unsupported)) { return Check.Refused(unknown); };
   let transport = _transport(message);
@@ -235,6 +287,15 @@ export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Iden
     return Check.Refused(refuse(message, 400, "Bad Request", identity, login));
   };
 
+  let even = _evenPort(message);
+  let token = _token(message);
+  let reserving = match (even) { null => false, reserve => reserve };
+
+  if ((even != null && token != null) || (additional != null && (reserving || token != null))
+    || (token != null && (token as Bytes).len() != 8)) {
+    return Check.Refused(refuse(message, 400, "Bad Request", identity, login));
+  };
+
   let want = fn(v6: Bool): Want { { v6, advertised: _advertised(terms, peer, v6) } };
 
   let wants = match (additional) {
@@ -245,7 +306,18 @@ export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Iden
   if (wants.first(fn(value: Want): Bool { value.advertised != null }) == null) {
     return Check.Refused(refuse(message, 440, "Address Family not Supported", identity, login));
   };
-  Check.Accepted({ wants, dual: additional != null })
+  let port = match (token) { null => match (even) { null => Port.Any, reserve => Port.Even(reserve) }, value => Port.Reserved(value) };
+  Check.Accepted({ wants, dual: additional != null, port })
+};
+
+/* The relay PORT says in the family V6 selects, advertised at ADVERTISED, and with an even port
+ * reserving the next, the socket held for it; null when there is none to be had. */
+let _opened = fn(port: Port, terms: Terms, registry: Registry, v6: Bool, advertised: Bytes): ?Tuple<Relay, ?Socket> {
+  match (port) {
+    Any => match (_relay(terms, v6, advertised)) { null => null, relay => (relay, null) },
+    Even(reserve) => _even(terms, v6, advertised, reserve),
+    Reserved(token) => match (take(registry, token, v6)) { Socket(socket) => (_relayOn(socket, v6, advertised), null), Nothing => null },
+  }
 };
 
 /* Opens the UDP relays a checked Allocate from PEER asked for, advertised as PLAN says and counted
@@ -260,13 +332,20 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
   let tid = message.header.tid;
   let relays = Array.new<Relay>(0);
   let errors = Array.new<Attr>(0);
+  let reservation: ?Bytes = null;
 
   for (want in plan.wants) {
     let family = want.v6 ? _IPV6 : _IPV4;
-    let opened = match (want.advertised) { null => null, ip => _relay(terms, want.v6, ip) };
+    let opened = match (want.advertised) { null => null, ip => _opened(plan.port, terms, registry, want.v6, ip) };
 
-    if (let is Relay as relay = opened) {
-      relays.push(relay);
+    if (let is Tuple<Relay, ?Socket> as found = opened) {
+      relays.push(found.0);
+
+      if (let is Socket as next = found.1) {
+        let held = Random.bytes(8);
+        reserve(registry, held, next, want.v6);
+        reservation = held;
+      };
     } else if (plan.dual) {
       let code = want.advertised == null ? (440, "Address Family not Supported") : (508, "Insufficient Capacity");
       errors.push(encodeAttribute(DecodedAttr.AddressErrorCode(family, code.0, code.1), tid));
@@ -275,7 +354,7 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
 
   if (relays.len() == 0) {
     free(registry, token);
-    return (_unavailable(message, terms, identity, login), null);
+    return (match (plan.port) { Reserved(_) => refuse(message, 508, "Insufficient Capacity", identity, login), _ => _unavailable(message, terms, identity, login) }, null);
   };
 
   if (let is Process<Command> as allocation = owner) {
@@ -285,6 +364,7 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
   let attrs = relays.map(fn(relay: Relay): Attr { encodeAttribute(DecodedAttr.XorRelayedAddress(relay.address), tid) });
   attrs.push(encodeAttribute(DecodedAttr.XorMappedAddress(toAddress(peer.ip, peer.port) as Address), tid));
   attrs.push(encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), tid));
+  if (let is Bytes as held = reservation) { attrs.push(Attr.ReservationToken(held)); };
   for (error in errors) { attrs.push(error); }
   let response = succeed(message, attrs, identity, login);
   (response, {
