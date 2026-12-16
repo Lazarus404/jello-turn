@@ -6,6 +6,7 @@ import std.net.Udp as Udp;
 import { parseV4, parseV6 } from std.net.Ip;
 import { Address, Attr, DecodedAttr, decodeMessage, frameLength, IntegrityKind, Message } from packet.Stun;
 import { parse, Transport } from turn.Config;
+import type { Plan } from turn.Allocate;
 import type { Running } from turn.Listen;
 import { listen } from turn.Listen;
 import type { Identity } from turn.Stun;
@@ -19,6 +20,10 @@ export let identity: Identity = {
 
 // A client on the loopback, as a listener sees it.
 export let client: Peer = { ip: Bytes.fromHex("7f000001"), port: 50000, localIp: Bytes.fromHex("7f000001"), localPort: 3478 };
+
+/* What an Allocate from the client is given: one IPv4 relay, advertised where the client reached
+ * the server. */
+export let ipv4: Plan = { wants: [{ v6: false, advertised: client.localIp }], dual: false };
 
 // The credentials alice signs with, keyed "key".
 export let login: Login = { credentials: { username: "alice", key: "key" }, integrity: IntegrityKind.Sha1 };

@@ -28,7 +28,7 @@ export let start = fn(quota: I32): Registry {
       let counts = new HashMap<Bytes, I32>();
       let relays = new HashMap<Address, Tuple<Process<Command>, Bytes>>();
       let claims = new HashMap<Bytes, Bytes>();
-      let bound = new HashMap<Bytes, Address>();
+      let bound = new HashMap<Bytes, Array<Address>>();
 
       while (true) {
         match (inbox.receive()) {
@@ -44,7 +44,9 @@ export let start = fn(quota: I32): Registry {
           },
           Bind(relay, allocation, token) => {
             relays.set(relay, (allocation, token));
-            bound.set(token, relay);
+            let held = bound.get(token) ?? Array.new<Address>(0);
+            held.push(relay);
+            bound.set(token, held);
           },
           // A relay a newer allocation has bound since is left alone.
           Free(token) => {
@@ -54,10 +56,10 @@ export let start = fn(quota: I32): Registry {
               claims.remove(token);
             };
 
-            if (let is Address as relay = bound.get(token)) {
+            for (relay in bound.get(token) ?? Array.new<Address>(0)) {
               if (match (relays.get(relay)) { null => false, owner => owner.1 == token }) { relays.remove(relay); };
-              bound.remove(token);
-            };
+            }
+            bound.remove(token);
           },
           Find(relay, reply) => {
             reply.send(match (relays.get(relay)) { null => Owner.Nobody, owner => Owner.Allocation(owner.0) });
@@ -75,7 +77,8 @@ export let claim = fn(registry: Registry, token: Bytes, ?username: Bytes): Bool 
   Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username as Bytes, token, reply) })
 };
 
-// Names ALLOCATION, started with TOKEN, as the owner of RELAY until TOKEN is freed.
+/* Names ALLOCATION, started with TOKEN, as the owner of RELAY, and of others bound, until TOKEN
+ * is freed. */
 export let bind = fn(registry: Registry, relay: Address, allocation: Process<Command>, token: Bytes) {
   registry.process.send(Request.Bind(relay, allocation, token));
 };

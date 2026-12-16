@@ -84,9 +84,9 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
 
         match (check(message, peer, terms, identity, login)) {
           Refused(reply) => Action.Reply(reply),
-          Accepted(advertised) => {
+          Accepted(plan) => {
             owner = login;
-            allocation = start(message, peer, advertised, terms, identity, registry, stream, session, login);
+            allocation = start(message, peer, plan, terms, identity, registry, stream, session, login);
             Action.Continue
           },
         }

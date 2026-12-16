@@ -1,0 +1,244 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.crypto.Random as Random;
+import std.net.Udp as Udp;
+import type { Config } from turn.Config;
+import { parse, Transport } from turn.Config;
+import type { Allocation, Relay } from turn.Allocate;
+import { check, open, refresh, teardown, termsOf } from turn.Allocate;
+import { ipOf, portOf } from turn.Data;
+import { listen } from turn.Listen;
+import { find, start } from turn.Registry;
+import type { Inbox, Process } from std.concurrent.Process;
+import std.concurrent.Process as Process;
+import type { Command } from turn.Session;
+import { client, codeOf, decoded, identity, login } from turn.Client;
+import {
+  Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, Message, Method,
+} from packet.Stun;
+import type { Peer } from quiver.Sockets;
+
+let tid = Bytes.fromHex("b7e7a701bc34d686fa87dfae");
+let loopback6 = Bytes.fromHex("00000000000000000000000000000001");
+let v6client: Peer = { ...client, localIp: loopback6 };
+
+let _config = fn(extra: Bytes, ?low: I32, ?high: I32): Config {
+  parse(`relay_port_min: ${low ?? 51300}\nrelay_port_max: ${high ?? 51309}\n` + extra)
+};
+
+let _encoded = fn(method: Method, attrs: Array<DecodedAttr>): Bytes {
+  encodeMessage({ method, class: Class.Request, length: 0, tid, rest: "", classicCookie: null },
+    attrs.map(fn(value: DecodedAttr): Attr { encodeAttribute(value, tid) }), null) as Bytes
+};
+
+/* The reply to an Allocate with ATTRS, which the client reached the server as AT, and the
+ * allocation
+ * it leaves. */
+let _allocate = fn(attrs: Array<DecodedAttr>, at: Peer, config: Config): Tuple<Message, ?Allocation> {
+  let message = decoded(_encoded(Method.Allocate, [DecodedAttr.RequestedTransport(17)].appendFrom(attrs, 0)));
+  let terms = termsOf(config);
+
+  match (check(message, at, terms, identity, login)) {
+    Refused(reply) => (decoded(reply), null),
+    Accepted(plan) => {
+      let (reply, allocation) = open(message, at, plan, terms, identity, start(0), Random.bytes(8), false, login);
+      (decoded(reply), allocation)
+    },
+  }
+};
+
+// The addresses of MESSAGE's XOR-RELAYED-ADDRESS attributes, in order.
+let _relayed = fn(message: Message): Array<Address> {
+  let out = Array.new<Address>(0);
+  for (value in message.values) { if (let XorRelayedAddress(address) = value) { out.push(address); }; }
+  out
+};
+
+// MESSAGE's ADDRESS-ERROR-CODE attributes as family and code, in order.
+let _errors = fn(message: Message): Array<Tuple<I32, I32>> {
+  let out = Array.new<Tuple<I32, I32>>(0);
+  for (value in message.values) { if (let AddressErrorCode(family, code, _) = value) { out.push((family, code)); }; }
+  out
+};
+
+// A relay of the family asked for, in the range, advertised at the address the client reached.
+let testRequestedFamily = fn(t: Test) {
+  let config = _config("");
+
+  for (attrs in [[], [DecodedAttr.RequestedAddressFamily(1)]]) {
+    let (reply, allocation) = _allocate(attrs, client, config);
+    T.equal(t, reply.header.class, Class.Success);
+    let relays = _relayed(reply);
+    T.equal(t, relays.len(), 1);
+    T.equal(t, ipOf(relays[0]), client.localIp);
+    T.isTrue(t, portOf(relays[0]) >= 51300 && portOf(relays[0]) <= 51309);
+    T.equal(t, _errors(reply).len(), 0);
+    teardown(allocation as Allocation);
+  }
+
+  let (six, allocation) = _allocate([DecodedAttr.RequestedAddressFamily(2)], v6client, config);
+  let relays = _relayed(six);
+  T.equal(t, relays.len(), 1);
+
+  match (relays[0]) {
+    V6(port, ip) => {
+      T.equal(t, ip, loopback6);
+      T.isTrue(t, port >= 51300 && port <= 51309);
+    },
+    V4(_, _) => { throw "relay family"; },
+  };
+  teardown(allocation as Allocation);
+
+  // The server's own IPv6 address serves a client that reached it over IPv4.
+  let configured = _config("server_ip6: 2001:db8::7\n");
+  let (viaV4, other) = _allocate([DecodedAttr.RequestedAddressFamily(2)], client, configured);
+  T.equal(t, ipOf(_relayed(viaV4)[0]), Bytes.fromHex("20010db8000000000000000000000007"));
+  teardown(other as Allocation);
+  null
+};
+
+let testFamilyRefused = fn(t: Test) {
+  let config = _config("");
+  let (none, a) = _allocate([DecodedAttr.RequestedAddressFamily(2)], client, config);
+  T.equal(t, codeOf(none), 440);
+  let (unknown, b) = _allocate([DecodedAttr.RequestedAddressFamily(3)], client, config);
+  T.equal(t, codeOf(unknown), 440);
+  let (both, c) = _allocate([DecodedAttr.RequestedAddressFamily(1), DecodedAttr.AdditionalAddressFamily(2)], v6client, config);
+  T.equal(t, codeOf(both), 400);
+  let (four, d) = _allocate([DecodedAttr.AdditionalAddressFamily(1)], v6client, config);
+  T.equal(t, codeOf(four), 400);
+  let (other, e) = _allocate([DecodedAttr.AdditionalAddressFamily(3)], v6client, config);
+  T.equal(t, codeOf(other), 400);
+
+  // A server with no address in either family has nothing to give.
+  let wild: Peer = { ...client, localIp: Bytes.fromHex("00000000") };
+  let (nowhere, f) = _allocate([DecodedAttr.AdditionalAddressFamily(2)], wild, config);
+  T.equal(t, codeOf(nowhere), 440);
+  for (allocation in [a, b, c, d, e, f]) { T.isNull(t, allocation); }
+  null
+};
+
+/* Both families asked for are given, one relay each, the second beside the first on a range of
+ * one port. */
+let testDualRelays = fn(t: Test) {
+  let config = _config("server_ip: 192.0.2.7\nserver_ip6: 2001:db8::7\n", 51310, 51310);
+  let (reply, allocation) = _allocate([DecodedAttr.AdditionalAddressFamily(2)], client, config);
+  T.equal(t, reply.header.class, Class.Success);
+  T.equal(t, _relayed(reply), [Address.V4(51310, Bytes.fromHex("c0000207")), Address.V6(51310, Bytes.fromHex("20010db8000000000000000000000007"))]);
+  T.equal(t, _errors(reply).len(), 0);
+  T.equal(t, (allocation as Allocation).relays.len(), 2);
+  teardown(allocation as Allocation);
+  null
+};
+
+// A family the server has no address in is reported beside the relay that was opened.
+let testDualPartial = fn(t: Test) {
+  let config = _config("");
+  let (reply, allocation) = _allocate([DecodedAttr.AdditionalAddressFamily(2)], client, config);
+  T.equal(t, reply.header.class, Class.Success);
+  T.equal(t, _relayed(reply).len(), 1);
+  T.equal(t, _errors(reply), [(2, 440)]);
+  teardown(allocation as Allocation);
+
+  let (six, v6) = _allocate([DecodedAttr.AdditionalAddressFamily(2)], v6client, _config("server_ip: 192.0.2.7\n"));
+  T.equal(t, _relayed(six).len(), 2);
+  teardown(v6 as Allocation);
+
+  // A family whose ports are taken is reported as 508, and the other still opens.
+  let taken = Udp.bind("::", 51320);
+  let (full, left) = _allocate([DecodedAttr.AdditionalAddressFamily(2)], v6client,
+    _config("server_ip: 192.0.2.7\n", 51320, 51320));
+  T.equal(t, full.header.class, Class.Success);
+  T.equal(t, _relayed(full), [Address.V4(51320, Bytes.fromHex("c0000207"))]);
+  T.equal(t, _errors(full), [(2, 508)]);
+  teardown(left as Allocation);
+  taken.close();
+  null
+};
+
+// A Refresh names a family only if the allocation holds a relay in it.
+let testRefreshFamily = fn(t: Test) {
+  let config = _config("server_ip: 192.0.2.7\nserver_ip6: 2001:db8::7\n");
+  let (_, dual) = _allocate([DecodedAttr.AdditionalAddressFamily(2)], client, config);
+  let (_, single) = _allocate([], client, config);
+
+  let ask = fn(allocation: ?Allocation, family: I32): Message {
+    decoded(refresh(allocation as Allocation, decoded(_encoded(Method.Refresh, [DecodedAttr.RequestedAddressFamily(family)])), login).0)
+  };
+
+  T.equal(t, ask(dual, 1).header.class, Class.Success);
+  T.equal(t, ask(dual, 2).header.class, Class.Success);
+  T.equal(t, codeOf(ask(dual, 3)), 443);
+  T.equal(t, ask(single, 1).header.class, Class.Success);
+  T.equal(t, codeOf(ask(single, 2)), 443);
+  teardown(dual as Allocation);
+  teardown(single as Allocation);
+  null
+};
+
+let _indication = fn(method: Method, attrs: Array<DecodedAttr>, values: Array<Attr>): Bytes {
+  encodeMessage({ method, class: Class.Indication, length: 0, tid, rest: "", classicCookie: null },
+    attrs.map(fn(value: DecodedAttr): Attr { encodeAttribute(value, tid) }).appendFrom(values, 0), null) as Bytes
+};
+
+// The Data indication in the datagram RAW: its peer and data.
+let _heard = fn(raw: ?Bytes): Tuple<?Address, ?Bytes> {
+  let message = decoded(raw);
+  let source = message.first(fn(value: DecodedAttr): Bool { if (let XorPeerAddress(_) = value) { true } else { false } });
+  let data = message.attrs.first(fn(attr: Attr): Bool { if (let Data(_) = attr) { true } else { false } });
+  (match (source) { XorPeerAddress(address) => address, _ => null }, match (data) { Data(value) => value, _ => null })
+};
+
+// One allocation relays between a client and peers of both families.
+let testDualData = fn(t: Test) {
+  let config = _config("server_ip: 127.0.0.1\nserver_ip6: ::1\n", 51330, 51339);
+  let open = listen({ transport: Transport.Udp, secure: false, host: "127.0.0.1", port: 0 }, config, identity, null, start(0), null);
+  let socket = Udp.bind("127.0.0.1", 0);
+
+  let ask = fn(method: Method, attrs: Array<DecodedAttr>): Message {
+    socket.sendToHost(_encoded(method, attrs), "127.0.0.1", open.port);
+    decoded(match (socket.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data })
+  };
+
+  let granted = ask(Method.Allocate, [DecodedAttr.RequestedTransport(17), DecodedAttr.AdditionalAddressFamily(2)]);
+  let relays = _relayed(granted);
+  T.equal(t, relays.len(), 2);
+  let (peer4, peer6) = (Udp.bind("127.0.0.1", 0), Udp.bind("::1", 0));
+  let (at4, at6) = (Address.V4(peer4.port(), Bytes.fromHex("7f000001")), Address.V6(peer6.port(), loopback6));
+  T.equal(t, ask(Method.CreatePerm, [DecodedAttr.XorPeerAddress(at4), DecodedAttr.XorPeerAddress(at6)]).header.class, Class.Success);
+
+  peer4.sendToHost("four", "127.0.0.1", portOf(relays[0]));
+  peer6.sendToHost("six", "::1", portOf(relays[1]));
+  let first = _heard(match (socket.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data });
+  let second = _heard(match (socket.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data });
+  T.equal(t, [first, second].len(), 2);
+  T.isTrue(t, (first.0 == at4 && first.1 == "four" && second.0 == at6 && second.1 == "six")
+    || (first.0 == at6 && first.1 == "six" && second.0 == at4 && second.1 == "four"));
+
+  for ((address, data, to) in [(at4, "to4", peer4), (at6, "to6", peer6)]) {
+    socket.sendToHost(_indication(Method.Send, [DecodedAttr.XorPeerAddress(address)], [Attr.Data(data)]), "127.0.0.1", open.port);
+    T.equal(t, match (to.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data }, data);
+  }
+  open.stop();
+  for (each in [socket, peer4, peer6]) { each.close(); }
+  null
+};
+
+// The registry finds an allocation by each of its relays, and loses them all when it is freed.
+let testRegistryRelays = fn(t: Test) {
+  let registry = start(0);
+  let owner = Process.spawn<Command>(fn(inbox: Inbox<Command>) { inbox.receive(); });
+  let message = decoded(_encoded(Method.Allocate, [DecodedAttr.RequestedTransport(17), DecodedAttr.AdditionalAddressFamily(2)]));
+  let terms = termsOf(_config("server_ip: 192.0.2.7\nserver_ip6: 2001:db8::7\n"));
+  let plan = match (check(message, client, terms, identity, login)) { Accepted(plan) => plan, Refused(_) => { throw "refused"; } };
+  let allocation = open(message, client, plan, terms, identity, registry, "token", false, login, owner).1 as Allocation;
+  let owned = fn(address: Address): Bool { match (find(registry, address)) { Allocation(_) => true, Nobody => false } };
+
+  T.equal(t, allocation.relays.map(fn(relay: Relay): Bool { owned(relay.address) }), [true, true]);
+  teardown(allocation);
+  T.equal(t, allocation.relays.map(fn(relay: Relay): Bool { owned(relay.address) }), [false, false]);
+  owner.stop();
+  null
+};

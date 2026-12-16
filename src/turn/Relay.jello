@@ -4,8 +4,11 @@ import std.concurrent.Process as Process;
 import std.crypto.Random as Random;
 import type { Inbox, Process } from std.concurrent.Process;
 import std.net.Udp as Udp;
+import type { Datagram } from std.net.Udp;
+import std.net.Wait as Wait;
+import type { Source } from std.net.Wait;
 import type { Login } from turn.Auth;
-import type { Allocation, Terms } from turn.Allocate;
+import type { Allocation, Plan, Relay, Terms } from turn.Allocate;
 import { open, reallocate, refresh, teardown } from turn.Allocate;
 import { relay, request, toClient } from turn.Data;
 import type { Registry } from turn.Registry;
@@ -27,21 +30,26 @@ let _answer = fn(allocation: Allocation, message: Message, ?login: Login): Tuple
   }
 };
 
-/* Runs ALLOCATION until its lifetime lapses, a Refresh deletes it or its relay fails: it waits on
- * the relay and its INBOX together, sending SESSION what is for the client. The reply to a
+/* Runs ALLOCATION until its lifetime lapses, a Refresh deletes it or a relay fails: it waits on
+ * its relays and its INBOX together, sending SESSION what is for the client. The reply to a
  * Refresh that deleted it, which is to follow its end. */
 let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<SessionMessage>): ?Bytes {
+  let sources = allocation.relays.map(fn(relay: Relay): Source { Wait.udp(relay.socket) });
   let tell = fn(data: ?Bytes) { if (let is Bytes as reply = data) { session.send(SessionMessage.Reply(reply)); }; };
 
   while (true) {
     let left = allocation.lapses - Process.now();
     if (left <= 0) { return null; };
 
-    match (try { allocation.socket.receiveOrWithin(inbox, 65536, left as I32) } catch (_) { return null; }) {
-      null => null,
-      Datagram(datagram) => {
-        if (let is Address as peer = toAddress(Udp.ipOf(datagram.address), Udp.portOf(datagram.address))) {
-          tell(toClient(allocation, peer, datagram.data));
+    match (try { Wait.any(sources, inbox, left as I32) } catch (_) { return null; }) {
+      Timeout => null,
+      Socket(index) => {
+        let datagram = try { allocation.relays[index].socket.receiveWithin(65536, 0) } catch (_) { return null; };
+
+        if (let is Datagram as received = datagram) {
+          if (let is Address as peer = toAddress(Udp.ipOf(received.address), Udp.portOf(received.address))) {
+            tell(toClient(allocation, peer, received.data));
+          };
         };
       },
       Message(Request(message, login)) => {
@@ -56,12 +64,12 @@ let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<
   }
 };
 
-/* Starts the allocation a checked Allocate, MESSAGE, from PEER asks for, advertised at ADVERTISED
+/* Starts the allocation a checked Allocate, MESSAGE, from PEER asks for, relayed as PLAN says
  * and made with LOGIN. It answers SESSION with every reply its client is sent, and with Ended once
  * it has ended, however it does, having freed what it held; a last reply, refusing it or to the
  * Refresh that deleted it, follows Ended, so that the session has forgotten it before the client
  * can ask again. STREAM is whether the client is reached over a stream. */
-export let start = fn(message: Message, peer: Peer, advertised: Bytes, terms: Terms, identity: Identity, registry: Registry,
+export let start = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, identity: Identity, registry: Registry,
   stream: Bool, session: Process<SessionMessage>, ?login: Login): Process<Command> {
   Process.spawn<Command>(fn(inbox: Inbox<Command>) {
     let token = Random.bytes(8);
@@ -73,7 +81,7 @@ export let start = fn(message: Message, peer: Peer, advertised: Bytes, terms: Te
       if (let is Bytes as reply = last) { session.send(SessionMessage.Reply(reply)); };
     });
 
-    let (reply, allocation) = open(message, peer, advertised, terms, identity, registry, token, stream, login, Process.self(inbox));
+    let (reply, allocation) = open(message, peer, plan, terms, identity, registry, token, stream, login, Process.self(inbox));
     opened = allocation;
 
     if (let is Allocation as running = allocation) {

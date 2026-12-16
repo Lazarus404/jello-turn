@@ -49,7 +49,7 @@ let _allocate = fn(message: Message, at: Peer, config: Config, identity: Identit
 
   match (check(message, at, terms, identity, login)) {
     Refused(reply) => (reply, null),
-    Accepted(advertised) => open(message, at, advertised, terms, identity, registry, Random.bytes(8), false, login),
+    Accepted(plan) => open(message, at, plan, terms, identity, registry, Random.bytes(8), false, login),
   }
 };
 
@@ -104,9 +104,9 @@ let testAllocate = fn(t: Test) {
   _signed(t, response);
   T.equal(t, _lifetime(response), 600);
   T.equal(t, _mapped(response), Address.V4(50000, peer.ip));
-  T.equal(t, relayedOf(response), allocation.relay);
+  T.equal(t, relayedOf(response), allocation.relays[0].address);
 
-  match (allocation.relay) {
+  match (allocation.relays[0].address) {
     V4(port, ip) => {
       T.isTrue(t, port >= 51000 && port <= 51019);
       T.equal(t, ip, peer.ip);

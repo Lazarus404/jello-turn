@@ -18,7 +18,7 @@ import { start as startRelay } from turn.Relay;
 import type { Command, SessionMessage } from turn.Session;
 import { Target } from turn.Session;
 import type { Inbox, Process } from std.concurrent.Process;
-import { client, codeOf, decoded, identity, login, readMessage, relayedOf } from turn.Client;
+import { client, codeOf, ipv4, decoded, identity, login, readMessage, relayedOf } from turn.Client;
 import std.net.Tcp as Tcp;
 import {
   Address, Attr, Class, DecodedAttr, encodeAttribute, encodeChannelData, encodeMessage, IntegrityKind,
@@ -41,7 +41,7 @@ let _encoded = fn(class: Class, method: Method, attrs: Array<DecodedAttr>): Byte
  * is one. */
 let _allocation = fn(config: Config, ?registry: Registry, ?owner: Process<Command>): Allocation {
   let message = decoded(_encoded(Class.Request, Method.Allocate, [DecodedAttr.RequestedTransport(17)]));
-  open(message, client, client.localIp, termsOf(config), identity, registry ?? start(0), Random.bytes(8), false, login, owner).1 as Allocation
+  open(message, client, ipv4, termsOf(config), identity, registry ?? start(0), Random.bytes(8), false, login, owner).1 as Allocation
 };
 
 // The reply to a METHOD request with ATTRS on ALLOCATION, which must be signed with alice's key.
@@ -329,23 +329,23 @@ let testRelayOwner = fn(t: Test) {
   let config = _config("");
   let owner = Process.spawn<Command>(fn(inbox: Inbox<Command>) { inbox.receive(); });
   let allocation = _allocation(config, registry, owner);
-  T.isTrue(t, _owned(find(registry, allocation.relay)));
+  T.isTrue(t, _owned(find(registry, allocation.relays[0].address)));
   let other = _allocation(config, registry);
-  _ask(t, other, config, Method.CreatePerm, [DecodedAttr.XorPeerAddress(allocation.relay)]);
-  T.isTrue(t, _owned(other.hairpins.get(allocation.relay)));
+  _ask(t, other, config, Method.CreatePerm, [DecodedAttr.XorPeerAddress(allocation.relays[0].address)]);
+  T.isTrue(t, _owned(other.hairpins.get(allocation.relays[0].address)));
   teardown(allocation);
-  T.isTrue(t, find(registry, allocation.relay) == Owner.Nobody);
-  _ask(t, other, config, Method.CreatePerm, [DecodedAttr.XorPeerAddress(allocation.relay)]);
-  T.isTrue(t, other.hairpins.get(allocation.relay) == Owner.Nobody);
+  T.isTrue(t, find(registry, allocation.relays[0].address) == Owner.Nobody);
+  _ask(t, other, config, Method.CreatePerm, [DecodedAttr.XorPeerAddress(allocation.relays[0].address)]);
+  T.isTrue(t, other.hairpins.get(allocation.relays[0].address) == Owner.Nobody);
   teardown(other);
 
   // A relay bound again under a newer token outlives the older token's freeing.
-  bind(registry, allocation.relay, owner, "older");
-  bind(registry, allocation.relay, owner, "newer");
+  bind(registry, allocation.relays[0].address, owner, "older");
+  bind(registry, allocation.relays[0].address, owner, "newer");
   free(registry, "older");
-  T.isTrue(t, _owned(find(registry, allocation.relay)));
+  T.isTrue(t, _owned(find(registry, allocation.relays[0].address)));
   free(registry, "newer");
-  T.isTrue(t, find(registry, allocation.relay) == Owner.Nobody);
+  T.isTrue(t, find(registry, allocation.relays[0].address) == Owner.Nobody);
   owner.stop();
   null
 };
@@ -380,7 +380,7 @@ let testEndedFirst = fn(t: Test) {
     while (order.len() < 3) { order = order + match (inbox.receive()) { Reply(_) => "R", Ended => "E" }; }
     if (order != "RER") { throw order; };
   });
-  let allocation = startRelay(_allocateMessage(), client, client.localIp, termsOf(_config("")), identity, registry, false, session, login);
+  let allocation = startRelay(_allocateMessage(), client, ipv4, termsOf(_config("")), identity, registry, false, session, login);
   allocation.send(Command.Request(decoded(_encoded(Class.Request, Method.Refresh, [DecodedAttr.Lifetime(0)])), login));
   T.isTrue(t, match (session.joinWithin(3000)) { Normal => true, _ => false });
   T.isTrue(t, claim(registry, "next", "alice"));
@@ -394,7 +394,7 @@ let testStoppedEarly = fn(t: Test) {
   let config = _config("");
 
   for (delay in [0, 0, 0, 1, 2, 5]) {
-    let allocation = startRelay(_allocateMessage(), client, client.localIp, termsOf(config), identity, registry, false, _quietSession(), login);
+    let allocation = startRelay(_allocateMessage(), client, ipv4, termsOf(config), identity, registry, false, _quietSession(), login);
     if (delay > 0) { Process.sleep(delay); };
     allocation.stop();
     allocation.join();
