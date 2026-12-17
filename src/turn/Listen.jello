@@ -170,7 +170,7 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
             return Action.Continue;
           };
           if (class == Class.Request && method == Method.ConnectionBind) { return bind(message); };
-          let served = match (method) { Allocate => true, Refresh => true, CreatePerm => true, ChannelBind => true, _ => false };
+          let served = match (method) { Allocate => true, Refresh => true, CreatePerm => true, ChannelBind => true, Connect => true, _ => false };
           class == Class.Request && served ? answer(message) : Action.Continue
         },
         message: fn(value: SessionMessage): Action {

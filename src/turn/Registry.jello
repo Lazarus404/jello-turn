@@ -19,6 +19,7 @@ enum Request {
   Link(allocation: Process<Command>, token: Bytes, reply: Reply<I32>);
   Unlink(id: I32);
   Resolve(id: I32, reply: Reply<Owner>);
+  ClaimPort(port: Address, token: Bytes, reply: Reply<Bool>);
 }
 
 // A held port's socket, if any; a reply cannot be null.
@@ -38,7 +39,8 @@ export enum Owner { Allocation(value: Process<Command>); Nobody; }
  * belongs to, which traffic between two of this server's relays is handed to. Each allocation's
  * share of both is kept under the token it was started with, which frees it all at once. It also
  * holds the ports EVEN-PORT reserves, each for HOLD milliseconds or until it is taken, whichever is
- * first, and the allocation each connection id of a TCP relay belongs to. */
+ * first, the allocation each connection id of a TCP relay belongs to, and the ports TCP relays
+ * listen on. */
 export typedef Registry = { let process: Process<Request>; };
 
 export let start = fn(quota: I32, hold: I32 = 30000): Registry {
@@ -50,6 +52,7 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
       let bound = new HashMap<Bytes, Array<Address>>();
       let reserved = new HashMap<Bytes, Reservation>();
       let links = new HashMap<I32, Tuple<Process<Command>, Bytes>>();
+      let listening = new HashMap<Address, Bytes>();
 
       while (true) {
         // Closes the holds that have ended, and finds how long until the next does.
@@ -101,12 +104,18 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
             bound.remove(token);
 
             for (id in links.keys()) { if ((links.get(id) as Tuple<Process<Command>, Bytes>).1 == token) { links.remove(id); }; }
+            for (port in listening.keys()) { if (listening.get(port) == token) { listening.remove(port); }; }
           },
           Link(allocation, token, reply) => {
             let id = 0;
             while (id == 0 || links.get(id) != null) { id = match (Random.bytes(4)) { bits[u32.be(value)] => value, _ => 0 }; }
             links.set(id, (allocation, token));
             reply.send(id);
+          },
+          ClaimPort(port, token, reply) => {
+            let free = listening.get(port) == null;
+            if (free) { listening.set(port, token); };
+            reply.send(free);
           },
           Unlink(id) => links.remove(id),
           Resolve(id, reply) => {
@@ -169,6 +178,13 @@ export let take = fn(registry: Registry, token: Bytes, v6: Bool): Held {
  * TOKEN holds, which finds ALLOCATION until it is unlinked or TOKEN is freed. */
 export let link = fn(registry: Registry, allocation: Process<Command>, token: Bytes): I32 {
   Process.call(registry.process, fn(reply: Reply<I32>): Request { Request.Link(allocation, token, reply) })
+};
+
+/* Claims PORT, an address a TCP relay listens on, for the allocation started with TOKEN until
+ * TOKEN is freed; whether it was free. Relay listeners are shared, so that a Connect can be made
+ * from the port, and it is this that keeps each one to a single allocation. */
+export let claimPort = fn(registry: Registry, port: Address, token: Bytes): Bool {
+  Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.ClaimPort(port, token, reply) })
 };
 
 // Forgets connection id ID, which may have gone already.

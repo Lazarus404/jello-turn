@@ -9,8 +9,8 @@ import type { Config } from turn.Config;
 import { parse, Transport } from turn.Config;
 import type { Allocation } from turn.Allocate;
 import { after, check, open, teardown, termsOf } from turn.Allocate;
-import { relay, request } from turn.Data;
-import { connectionOf, lapse } from turn.Streams;
+import { permit, portOf, relay, request } from turn.Data;
+import { connect, connectionOf, lapse } from turn.Streams;
 import { Target } from turn.Session;
 import { listen } from turn.Listen;
 import type { Running } from turn.Listen;
@@ -59,7 +59,7 @@ let _allocated = fn(t: Test, open: Running): Tuple<Stream, I32> {
   let control = Tcp.connect("127.0.0.1", open.port);
   let reply = _ask(control, _encoded(Method.Allocate, [DecodedAttr.RequestedTransport(6)]));
   T.equal(t, reply.header.class, Class.Success);
-  let port = match (relayedOf(reply) as Address) { V4(port, _) => port, V6(port, _) => port };
+  let port = portOf(relayedOf(reply) as Address);
   let peer = Address.V4(1, Bytes.fromHex("7f000001"));
   T.equal(t, _ask(control, _encoded(Method.CreatePerm, [DecodedAttr.XorPeerAddress(peer)])).header.class, Class.Success);
   (control, port)
@@ -110,7 +110,7 @@ let testNoPermission = fn(t: Test) {
   let open = _serve();
   let control = Tcp.connect("127.0.0.1", open.port);
   let reply = _ask(control, _encoded(Method.Allocate, [DecodedAttr.RequestedTransport(6)]));
-  let port = match (relayedOf(reply) as Address) { V4(port, _) => port, V6(port, _) => port };
+  let port = portOf(relayedOf(reply) as Address);
   let peer = Tcp.connect("127.0.0.1", port);
   T.equal(t, peer.read(64), "");
   T.isNull(t, readMessage(control, 200));
@@ -201,4 +201,120 @@ let testAllocationEnds = fn(t: Test) {
   data.close();
   peer.close();
   open.stop();
+};
+
+// The Connect for the peer listening on PORT at the loopback, and its reply.
+let _connect = fn(control: Stream, port: I32): Message {
+  _ask(control, _encoded(Method.Connect, [DecodedAttr.XorPeerAddress(Address.V4(port, Bytes.fromHex("7f000001")))]))
+};
+
+/* A Connect dials the peer from the relay's own port, answers with the connection id, and holds the
+ * connection for the client's ConnectionBind, when the two carry each other's bytes. */
+let testConnect = fn(t: Test) {
+  let open = _serve();
+  let (control, port) = _allocated(t, open);
+  let listener = Tcp.listen("127.0.0.1", 0);
+  let reply = _connect(control, listener.port());
+  T.equal(t, (reply.header.class, reply.header.method), (Class.Success, Method.Connect));
+  let id = _connectionId(reply);
+  T.isTrue(t, id != -1);
+
+  let peer = listener.acceptWithin(2000) as Stream;
+  T.equal(t, peer.peerPort(), port);
+  let (data, bound) = _bind(open, id, "first");
+  T.equal(t, bound.header.class, Class.Success);
+  T.equal(t, _bytes(peer, 5), "first");
+  data.write("to peer");
+  T.equal(t, _bytes(peer, 7), "to peer");
+  peer.write("to client");
+  T.equal(t, _bytes(data, 9), "to client");
+
+  /* The id is spent, and the peer is no longer held, but the connection is still up and there is no
+   * second one between the same two ports. */
+  T.equal(t, codeOf(_bind(open, id, "").1), 400);
+  T.equal(t, codeOf(_connect(control, listener.port())), 447);
+  listener.close();
+  peer.close();
+  data.close();
+  control.close();
+  open.stop();
+};
+
+/* A Connect needs a peer with a permission, in a family the relay is in, that is neither being
+ * connected to nor refusing, and an allocation that is TCP. */
+let testConnectRefused = fn(t: Test) {
+  let open = _serve();
+  let (control, _) = _allocated(t, open);
+  let listener = Tcp.listen("127.0.0.1", 0);
+  T.equal(t, codeOf(_ask(control, _encoded(Method.Connect, []))), 400);
+  T.equal(t, codeOf(_ask(control, _encoded(Method.Connect, [DecodedAttr.XorPeerAddress(Address.V6(80, Bytes.fromHex("20010db8000000000000000000000001")))]))), 443);
+  T.equal(t, _connect(control, listener.port()).header.class, Class.Success);
+  T.equal(t, codeOf(_connect(control, listener.port())), 446);
+
+  let closed = Tcp.listen("127.0.0.1", 0);
+  let gone = closed.port();
+  closed.close();
+  T.equal(t, codeOf(_connect(control, gone)), 447);
+  T.equal(t, codeOf(_connect(control, gone)), 447);
+  listener.close();
+  control.close();
+
+  // Without a permission, and on an allocation that is not TCP.
+  let bare = Tcp.connect("127.0.0.1", open.port);
+  T.equal(t, _ask(bare, _encoded(Method.Allocate, [DecodedAttr.RequestedTransport(6)])).header.class, Class.Success);
+  T.equal(t, codeOf(_connect(bare, 9)), 403);
+  bare.close();
+
+  let udp = Tcp.connect("127.0.0.1", open.port);
+  T.equal(t, _ask(udp, _encoded(Method.Allocate, [DecodedAttr.RequestedTransport(17)])).header.class, Class.Success);
+  T.equal(t, codeOf(_connect(udp, 9)), 437);
+  udp.close();
+  open.stop();
+};
+
+/* A TCP relay's port is its allocation's alone, though listeners are shared so that a Connect can
+ * be made from them: with two ports, a third allocation has none to be given. */
+let testRelaysExclusive = fn(t: Test) {
+  let open = listen({ transport: Transport.Tcp, secure: false, host: "127.0.0.1", port: 0 },
+    parse("relay_port_min: 51458\nrelay_port_max: 51459\n"), identity, null, start(0), null);
+
+  let allocate = fn(): Tuple<Stream, Message> {
+    let control = Tcp.connect("127.0.0.1", open.port);
+    (control, _ask(control, _encoded(Method.Allocate, [DecodedAttr.RequestedTransport(6)])))
+  };
+  let (first, one) = allocate();
+  let (second, two) = allocate();
+  let (third, three) = allocate();
+  T.equal(t, (one.header.class, two.header.class), (Class.Success, Class.Success));
+  T.isTrue(t, relayedOf(one) != relayedOf(two));
+  T.equal(t, codeOf(three), 508);
+  first.close();
+  second.close();
+  third.close();
+  open.stop();
+};
+
+/* A peer being dialled, as one held is, has a connection already: a second Connect to it is 446
+ * before another dial starts. */
+let testConnectDialling = fn(t: Test) {
+  let held = _tcpAllocation();
+  let peer = Address.V4(9, Bytes.fromHex("7f000001"));
+  permit(held, peer);
+  held.dialling.set(peer, true);
+  let message = decoded(_encoded(Method.Connect, [DecodedAttr.XorPeerAddress(peer)]));
+  T.equal(t, codeOf(decoded(connect(held, message, login) as Bytes)), 446);
+  T.equal(t, held.dialling.size(), 1);
+  teardown(held);
+};
+
+/* A permission is for an IP, so a Connect is checked for the port as well: the server's own
+ * listeners are not to be dialled from its relay. */
+let testConnectForbidden = fn(t: Test) {
+  let held = _tcpAllocation();
+  let own = Address.V4(termsOf(_config()).listenerPorts[0], Bytes.fromHex("7f000001"));
+  permit(held, own);
+  let message = decoded(_encoded(Method.Connect, [DecodedAttr.XorPeerAddress(own)]));
+  T.equal(t, codeOf(decoded(connect(held, message, login) as Bytes)), 403);
+  T.equal(t, held.dialling.size(), 0);
+  teardown(held);
 };

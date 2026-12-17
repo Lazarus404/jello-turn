@@ -15,7 +15,7 @@ import type { Config, Endpoint, Listener } from turn.Config;
 import type { Peer } from quiver.Sockets;
 import type { Registry } from turn.Registry;
 import type { Owner } from turn.Registry;
-import { bind, claim, free, reserve, take } from turn.Registry;
+import { bind, claim, claimPort, free, reserve, take } from turn.Registry;
 import type { Command, SessionMessage } from turn.Session;
 import type { Identity } from turn.Stun;
 import { ANY_V4, ANY_V6, failure, toAddress, unknownTypes } from turn.Stun;
@@ -72,8 +72,8 @@ export typedef Held = {
  * hairpins map a peer at a relay's own IP to the allocation, if any, that owns it. CLIENT is the
  * client's IP, and STREAM whether it is reached over a stream, which pads ChannelData. A TCP
  * allocation has STREAMS in place of relays, holds the peer connections its listeners accepted by
- * connection id as HELD, and has the sessions that took them as TAKEN; OWNER is the username it
- * was made for and PROCESS its own. HOPS and
+ * connection id as HELD, has the sessions that took them as TAKEN and the peers it is connecting to
+ * as DIALLING; OWNER is the username it was made for and PROCESS its own. HOPS and
  * TCLASS are the hop limit and traffic class last set on the relay that faces the other family
  * from the client, -1 before any. */
 export typedef Allocation = {
@@ -100,6 +100,7 @@ export typedef Allocation = {
   let process: ?Process<Command>;
   let held: HashMap<I32, Held>;
   let taken: HashMap<I32, Process<SessionMessage>>;
+  let dialling: HashMap<Address, Bool>;
 };
 
 /* A family a relay is wanted in, and the address it would be advertised at, null when the server
@@ -275,8 +276,11 @@ let _advertised = fn(terms: Terms, peer: Peer, v6: Bool): ?Bytes {
   peer.localIp.len() == length && peer.localIp != wildcard ? peer.localIp : null
 };
 
+// The host that binds every address in the IPv6 family when V6, else IPv4.
+export let anyHost = fn(v6: Bool): Bytes { v6 ? "::" : "0.0.0.0" };
+
 // A relay in the IPv6 family when V6, else IPv4, on PORT, or null when it is taken.
-let _bound = fn(v6: Bool, port: I32): ?Socket { try { Udp.bind(v6 ? "::" : "0.0.0.0", port) } catch (_) { null } };
+let _bound = fn(v6: Bool, port: I32): ?Socket { try { Udp.bind(anyHost(v6), port) } catch (_) { null } };
 
 // The address of a relay on PORT in the IPv6 family when V6, else IPv4, advertised at ADVERTISED.
 let _advertisedAt = fn(port: I32, v6: Bool, advertised: Bytes): Address {
@@ -311,19 +315,26 @@ let _relay = fn(terms: Terms, v6: Bool, advertised: Bytes): ?Relay {
   }
 };
 
-// The TCP relay LISTENER is, advertised at ADVERTISED.
-let _passiveOn = fn(listener: TcpListener, v6: Bool, advertised: Bytes): StreamRelay {
+/* A TCP relay on the first free port, as _relay finds one, for the allocation started with TOKEN.
+ * Its listener is shared so that a Connect can be made from its port, and so REGISTRY is what
+ * keeps it the only one on the port; the operating system no longer does, so another program that
+ * shares ports could listen there too. */
+let _passive = fn(terms: Terms, v6: Bool, advertised: Bytes, registry: Registry, token: Bytes): ?StreamRelay {
+  let share = fn(port: I32): ?TcpListener {
+    match (try { Tcp.listen(anyHost(v6), port, true) } catch (_) { null }) {
+      null => null,
+      found => {
+        if (claimPort(registry, _advertisedAt(port, v6, v6 ? ANY_V6 : ANY_V4), token)) { return found; };
+        found.close();
+        null
+      },
+    }
+  };
+
+  let found = _firstFree(terms, share);
+  if (found == null) { return null; };
+  let listener = found as TcpListener;
   { listener, address: _advertisedAt(listener.port(), v6, advertised) }
-};
-
-// A TCP relay on the first free port, as _relay finds one. It is the only listener on its port.
-let _passive = fn(terms: Terms, v6: Bool, advertised: Bytes): ?StreamRelay {
-  let listen = fn(port: I32): ?TcpListener { try { Tcp.listen(v6 ? "::" : "0.0.0.0", port) } catch (_) { null } };
-
-  match (_firstFree(terms, listen)) {
-    null => null,
-    listener => _passiveOn(listener, v6, advertised),
-  }
 };
 
 /* As _relay on an even port, and with RESERVE the socket on the port after it as well, which
@@ -428,7 +439,7 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
   for (want in plan.wants) {
     if (plan.tcp) {
       if (let is Bytes as ip = want.advertised) {
-        if (let is StreamRelay as found = _passive(terms, want.v6, ip)) { streams.push(found); };
+        if (let is StreamRelay as found = _passive(terms, want.v6, ip, registry, token)) { streams.push(found); };
       };
       continue;
     };
@@ -469,7 +480,6 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
 
   if (let is Process<Command> as allocation = owner) {
     for (relay in relays) { bind(registry, relay.address, allocation, token); }
-    for (relay in streams) { bind(registry, relay.address, allocation, token); }
   };
   let lifetime = _lifetime(_requested(message), terms);
   let attrs = relays.map(fn(relay: Relay): Attr { encodeAttribute(DecodedAttr.XorRelayedAddress(relay.address), tid) });
@@ -484,7 +494,7 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
     client: peer.ip, stream, dontFragment: plan.dontFragment, marked: plan.dontFragment, hops: -1, tclass: -1, lapses: after(lifetime), permissions: new HashMap<Bytes, I64>(),
     channels: new HashMap<I32, Tuple<Address, I64>>(), peers: new HashMap<Address, I32>(),
     hairpins: new HashMap<Address, Owner>(), owner: usernameOf(login), process: owner, held: new HashMap<I32, Held>(),
-    taken: new HashMap<I32, Process<SessionMessage>>(),
+    taken: new HashMap<I32, Process<SessionMessage>>(), dialling: new HashMap<Address, Bool>(),
   })
 };
 
@@ -498,7 +508,7 @@ export let reallocate = fn(allocation: Allocation, message: Message, ?login: Log
 /* Answers a Refresh of ALLOCATION: a LIFETIME of zero deletes it, and any other sets how long it
  * has left; a family none of its relays is in is refused with 443. The reply, and whether the
  * allocation lives on. */
-export let refresh = fn(allocation: Allocation, message: Message, ?login: Login): Tuple<Bytes, Bool> {
+export let refresh = fn(allocation: Allocation, message: Message, ?login: Login): Tuple<?Bytes, Bool> {
   let identity = allocation.identity;
   if (let is Bytes as unknown = refuseUnknown(message, identity, login)) { return (unknown, true); };
 

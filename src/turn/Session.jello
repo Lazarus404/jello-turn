@@ -20,11 +20,14 @@ export enum Bound { Taken(stream: Stream); Unknown; Wrong; }
  * from the client to relay with the TTL and TOS the client's datagram arrived with (each -1 when
  * it gave none, as a stream's never does), data another of this server's relays, at SOURCE, sent
  * it, a ConnectionBind from the session SESSION, of a connection that USERNAME was checked as,
- * for the peer connection ID, or that the session of connection ID has ended. */
+ * for the peer connection ID, that the session of connection ID has ended, or what dialling PEER
+ * for MESSAGE, a client's Connect made with LOGIN, made: the connection, or null when there is
+ * none. */
 export enum Command {
   Request(message: Message, login: ?Login);
   Relay(target: Target, data: Bytes, ttl: I32, tos: I32);
   Hairpin(source: Address, data: Bytes);
   Bind(id: I32, username: ?Bytes, session: Process<SessionMessage>, reply: Reply<Bound>);
   Released(id: I32);
+  Dialled(message: Message, login: ?Login, peer: Address, outcome: ?Stream);
 }

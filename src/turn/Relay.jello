@@ -11,7 +11,7 @@ import type { Login } from turn.Auth;
 import type { Allocation, Plan, Relay, Terms } from turn.Allocate;
 import { open, reallocate, refresh, teardown } from turn.Allocate;
 import { relay, request, toClient, unreachable } from turn.Data;
-import { announce, lapse, takeHeld } from turn.Streams;
+import { announce, connect, dialled, lapse, takeHeld } from turn.Streams;
 import type { Registry } from turn.Registry;
 import { free } from turn.Registry;
 import type { Command } from turn.Session;
@@ -23,10 +23,11 @@ import type { Peer } from quiver.Sockets;
 
 /* The reply to MESSAGE, a request ALLOCATION's client made with LOGIN, and whether the allocation
  * lives on after it. */
-let _answer = fn(allocation: Allocation, message: Message, ?login: Login): Tuple<Bytes, Bool> {
+let _answer = fn(allocation: Allocation, message: Message, ?login: Login): Tuple<?Bytes, Bool> {
   match (message.header.method) {
     Allocate => (reallocate(allocation, message, login), true),
     Refresh => refresh(allocation, message, login),
+    Connect => (connect(allocation, message, login), true),
     _ => (request(allocation, message, login), true),
   }
 };
@@ -66,6 +67,7 @@ let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<
       Message(Hairpin(source, data)) => tell(toClient(allocation, source, data)),
       Message(Bind(id, username, session, reply)) => reply.send(takeHeld(allocation, id, username, session)),
       Message(Released(id)) => allocation.taken.remove(id),
+      Message(Dialled(message, login, peer, outcome)) => tell(dialled(allocation, message, login, peer, outcome)),
       Unreachable(error) => {
         if (let is Address as peer = toAddress(Udp.ipOf(error.address), Udp.portOf(error.address))) {
           tell(unreachable(allocation, peer, error.kind, error.code, error.data));

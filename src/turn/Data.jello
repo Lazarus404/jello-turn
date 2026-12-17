@@ -14,7 +14,7 @@ import type { Identity } from turn.Stun;
 import { ANY_V4, ANY_V6 } from turn.Stun;
 
 // The XOR-PEER-ADDRESS values MESSAGE carries, in order.
-let _peers = fn(message: Message): Array<Address> {
+export let peersOf = fn(message: Message): Array<Address> {
   let peers = Array.new<Address>(0);
   for (value in message.values) { if (let XorPeerAddress(peer) = value) { peers.push(peer); }; }
   peers
@@ -136,7 +136,7 @@ let _local = fn(allocation: Allocation, peer: Address): Bool {
 export let request = fn(allocation: Allocation, message: Message, ?login: Login): Bytes {
   let identity = allocation.identity;
   if (let is Bytes as unknown = refuseUnknown(message, identity, login)) { return unknown; };
-  let peers = _peers(message);
+  let peers = peersOf(message);
   let binding = message.header.method == Method.ChannelBind;
   let channel = binding ? _channel(message) : null;
 
@@ -189,7 +189,7 @@ let _deliver = fn(allocation: Allocation, peer: Address, data: Bytes) {
  * XOR-PEER-ADDRESS, with the don't-fragment bit set if it has DONT-FRAGMENT, and with the TTL and
  * TOS its datagram arrived with; null when it lacks either. */
 export let sendOf = fn(message: Message, ttl: I32, tos: I32): ?Command {
-  let peers = _peers(message);
+  let peers = peersOf(message);
   let data = message.attrs.first(fn(attr: Attr): Bool { if (let Data(_) = attr) { true } else { false } });
 
   match (data) {
