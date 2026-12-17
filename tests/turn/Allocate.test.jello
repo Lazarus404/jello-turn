@@ -47,7 +47,7 @@ let _allocate = fn(message: Message, at: Peer, config: Config, identity: Identit
   if (let is Allocation as existing = current) { return (reallocate(existing, message, login), existing); };
   let terms = termsOf(config);
 
-  match (check(message, at, terms, identity, login)) {
+  match (check(message, at, terms, identity, false, login)) {
     Refused(reply) => (reply, null),
     Accepted(plan) => open(message, at, plan, terms, identity, registry, Random.bytes(8), false, login),
   }

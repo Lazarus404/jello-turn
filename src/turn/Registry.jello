@@ -1,6 +1,7 @@
 package turn;
 
 import std.concurrent.Process as Process;
+import std.crypto.Random as Random;
 import type { Inbox, Process, Reply } from std.concurrent.Process;
 import type { HashMap } from std.core.HashMap;
 import { HashMap } from std.core.HashMap;
@@ -15,6 +16,9 @@ enum Request {
   Find(relay: Address, reply: Reply<Owner>);
   Reserve(token: Bytes, socket: Socket, v6: Bool);
   Take(token: Bytes, v6: Bool, reply: Reply<Held>);
+  Link(allocation: Process<Command>, token: Bytes, reply: Reply<I32>);
+  Unlink(id: I32);
+  Resolve(id: I32, reply: Reply<Owner>);
 }
 
 // A held port's socket, if any; a reply cannot be null.
@@ -34,7 +38,7 @@ export enum Owner { Allocation(value: Process<Command>); Nobody; }
  * belongs to, which traffic between two of this server's relays is handed to. Each allocation's
  * share of both is kept under the token it was started with, which frees it all at once. It also
  * holds the ports EVEN-PORT reserves, each for HOLD milliseconds or until it is taken, whichever is
- * first. */
+ * first, and the allocation each connection id of a TCP relay belongs to. */
 export typedef Registry = { let process: Process<Request>; };
 
 export let start = fn(quota: I32, hold: I32 = 30000): Registry {
@@ -45,6 +49,7 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
       let claims = new HashMap<Bytes, Bytes>();
       let bound = new HashMap<Bytes, Array<Address>>();
       let reserved = new HashMap<Bytes, Reservation>();
+      let links = new HashMap<I32, Tuple<Process<Command>, Bytes>>();
 
       while (true) {
         // Closes the holds that have ended, and finds how long until the next does.
@@ -94,6 +99,18 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
               if (match (relays.get(relay)) { null => false, owner => owner.1 == token }) { relays.remove(relay); };
             }
             bound.remove(token);
+
+            for (id in links.keys()) { if ((links.get(id) as Tuple<Process<Command>, Bytes>).1 == token) { links.remove(id); }; }
+          },
+          Link(allocation, token, reply) => {
+            let id = 0;
+            while (id == 0 || links.get(id) != null) { id = match (Random.bytes(4)) { bits[u32.be(value)] => value, _ => 0 }; }
+            links.set(id, (allocation, token));
+            reply.send(id);
+          },
+          Unlink(id) => links.remove(id),
+          Resolve(id, reply) => {
+            reply.send(match (links.get(id)) { null => Owner.Nobody, owner => Owner.Allocation(owner.0) });
           },
           Find(relay, reply) => {
             reply.send(match (relays.get(relay)) { null => Owner.Nobody, owner => Owner.Allocation(owner.0) });
@@ -146,4 +163,18 @@ export let reserve = fn(registry: Registry, token: Bytes, socket: Socket, v6: Bo
 // The socket held for TOKEN, in the IPv6 family when V6, which is then no longer held.
 export let take = fn(registry: Registry, token: Bytes, v6: Bool): Held {
   Process.call(registry.process, fn(reply: Reply<Held>): Request { Request.Take(token, v6, reply) })
+};
+
+/* A connection id, unused across the server, for a peer connection the allocation started with
+ * TOKEN holds, which finds ALLOCATION until it is unlinked or TOKEN is freed. */
+export let link = fn(registry: Registry, allocation: Process<Command>, token: Bytes): I32 {
+  Process.call(registry.process, fn(reply: Reply<I32>): Request { Request.Link(allocation, token, reply) })
+};
+
+// Forgets connection id ID, which may have gone already.
+export let unlink = fn(registry: Registry, id: I32) { registry.process.send(Request.Unlink(id)); };
+
+// The allocation holding the peer connection with ID.
+export let resolve = fn(registry: Registry, id: I32): Owner {
+  Process.call(registry.process, fn(reply: Reply<Owner>): Request { Request.Resolve(id, reply) })
 };

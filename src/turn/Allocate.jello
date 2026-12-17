@@ -4,6 +4,8 @@ import std.crypto.Random as Random;
 import std.net.Ip as Ip;
 import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
+import std.net.Tcp as Tcp;
+import type { Listener as TcpListener, Stream } from std.net.Tcp;
 import std.concurrent.Process as Process;
 import type { Process } from std.concurrent.Process;
 import type { HashMap } from std.core.HashMap;
@@ -14,7 +16,7 @@ import type { Peer } from quiver.Sockets;
 import type { Registry } from turn.Registry;
 import type { Owner } from turn.Registry;
 import { bind, claim, free, reserve, take } from turn.Registry;
-import type { Command } from turn.Session;
+import type { Command, SessionMessage } from turn.Session;
 import type { Identity } from turn.Stun;
 import { ANY_V4, ANY_V6, failure, toAddress, unknownTypes } from turn.Stun;
 import { Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, IntegrityKind, Message } from packet.Stun;
@@ -49,16 +51,34 @@ export typedef Relay = {
   let address: Address;
 };
 
+// A TCP relay: the listener peers connect to, and the address it is advertised at.
+export typedef StreamRelay = {
+  let listener: TcpListener;
+  let address: Address;
+};
+
+/* A peer connection a TCP relay holds for its client to take with ConnectionBind: who it is from,
+ * the stream, and when it is closed if not taken. */
+export typedef Held = {
+  let peer: Address;
+  let stream: Stream;
+  let ends: I64;
+};
+
 /* One allocation: the relays it owns, one for each address family it was given, until Refresh 0,
  * the lapse of its lifetime or the end of its process, and TOKEN, under which the registry keeps
  * their addresses and its place in its owner's quota. Permissions map a peer IP, and channels a
  * number, to when they lapse; peers mirror channels, mapping an address back to its channel;
  * hairpins map a peer at a relay's own IP to the allocation, if any, that owns it. CLIENT is the
- * client's IP, and STREAM whether it is reached over a stream, which pads ChannelData. HOPS and
+ * client's IP, and STREAM whether it is reached over a stream, which pads ChannelData. A TCP
+ * allocation has STREAMS in place of relays, holds the peer connections its listeners accepted by
+ * connection id as HELD, and has the sessions that took them as TAKEN; OWNER is the username it
+ * was made for and PROCESS its own. HOPS and
  * TCLASS are the hop limit and traffic class last set on the relay that faces the other family
  * from the client, -1 before any. */
 export typedef Allocation = {
   let relays: Array<Relay>;
+  let streams: Array<StreamRelay>;
   let allocateTid: Bytes;
   let allocateReply: Bytes;
   let registry: Registry;
@@ -76,6 +96,10 @@ export typedef Allocation = {
   let channels: HashMap<I32, Tuple<Address, I64>>;
   let peers: HashMap<Address, I32>;
   let hairpins: HashMap<Address, Owner>;
+  let owner: ?Bytes;
+  let process: ?Process<Command>;
+  let held: HashMap<I32, Held>;
+  let taken: HashMap<I32, Process<SessionMessage>>;
 };
 
 /* A family a relay is wanted in, and the address it would be advertised at, null when the server
@@ -91,9 +115,10 @@ export enum Port { Any; Even(reserve: Bool); Reserved(token: Bytes); }
 
 /* The relays an Allocate asked for: the families to open them in, and whether both were asked for,
  * in which case one that cannot be opened is reported in the reply and the other still is; the
- * port they are opened on; and whether everything sent from them is to have the don't-fragment
- * bit set. */
+ * port they are opened on; whether everything sent from them is to have the don't-fragment
+ * bit set; and whether they are TCP listeners, not UDP sockets. */
 export typedef Plan = {
+  let tcp: Bool;
   let wants: Array<Want>;
   let dual: Bool;
   let port: Port;
@@ -107,6 +132,8 @@ export enum Check { Refused(reply: Bytes); Accepted(plan: Plan); }
 let _DONT_FRAGMENT = 0x1A;
 
 // The values of REQUESTED-ADDRESS-FAMILY and ADDITIONAL-ADDRESS-FAMILY.
+let _UDP = 17;
+let _TCP = 6;
 let _IPV4 = 1;
 let _IPV6 = 2;
 
@@ -139,7 +166,7 @@ let _transport = fn(message: Message): ?I32 {
   }
 };
 
-let _username = fn(?login: Login): ?Bytes { match (login) { null => null, value => value.credentials.username } };
+export let usernameOf = fn(?login: Login): ?Bytes { match (login) { null => null, value => value.credentials.username } };
 
 let _nothing = fn(_: Attr): Bool { false };
 
@@ -196,6 +223,21 @@ export let relayIn = fn(allocation: Allocation, v6: Bool): ?Relay {
   allocation.relays.first(fn(relay: Relay): Bool { isV6(relay.address) == v6 })
 };
 
+// Whether ALLOCATION relays TCP, which it does with listeners in place of sockets.
+export let isTcp = fn(allocation: Allocation): Bool { allocation.streams.len() > 0 };
+
+/* The address ALLOCATION is relayed at in the IPv6 family when V6, else the IPv4, whether by a UDP
+ * relay or a TCP one, or null when it has none. */
+export let relayAddress = fn(allocation: Allocation, v6: Bool): ?Address {
+  match (relayIn(allocation, v6)) {
+    null => match (allocation.streams.first(fn(relay: StreamRelay): Bool { isV6(relay.address) == v6 })) {
+      null => null,
+      relay => relay.address,
+    },
+    relay => relay.address,
+  }
+};
+
 let _key = fn(?login: Login): ?Bytes { match (login) { null => null, value => value.credentials.key } };
 
 let _sha256 = fn(?login: Login): Bool { match (login) { null => false, value => value.integrity == IntegrityKind.Sha256 } };
@@ -236,23 +278,52 @@ let _advertised = fn(terms: Terms, peer: Peer, v6: Bool): ?Bytes {
 // A relay in the IPv6 family when V6, else IPv4, on PORT, or null when it is taken.
 let _bound = fn(v6: Bool, port: I32): ?Socket { try { Udp.bind(v6 ? "::" : "0.0.0.0", port) } catch (_) { null } };
 
-// The relay SOCKET is, advertised at ADVERTISED.
-let _relayOn = fn(socket: Socket, v6: Bool, advertised: Bytes): Relay {
-  { socket, address: v6 ? Address.V6(socket.port(), advertised) : Address.V4(socket.port(), advertised) }
+// The address of a relay on PORT in the IPv6 family when V6, else IPv4, advertised at ADVERTISED.
+let _advertisedAt = fn(port: I32, v6: Bool, advertised: Bytes): Address {
+  v6 ? Address.V6(port, advertised) : Address.V4(port, advertised)
 };
 
-/* A relay socket on the first free port of the configured range from a random one onwards, in the
- * IPv6 family when V6, and its address as ADVERTISED; null when every port is taken. */
-let _relay = fn(terms: Terms, v6: Bool, advertised: Bytes): ?Relay {
+// The relay SOCKET is, advertised at ADVERTISED.
+let _relayOn = fn(socket: Socket, v6: Bool, advertised: Bytes): Relay {
+  { socket, address: _advertisedAt(socket.port(), v6, advertised) }
+};
+
+/* What OPEN gives for the first port of the configured range, from a random one onwards, that it
+ * can make something on; null when every port is taken. */
+let _firstFree<T> = fn(terms: Terms, open: (I32) -> ?T): ?T {
   let span = terms.relayPortMax - terms.relayPortMin + 1;
   let start = match (Random.bytes(2)) { bits[16(value)] => value % span, _ => 0 };
   let tried = 0;
 
   while (tried < span) {
-    if (let is Socket as bound = _bound(v6, terms.relayPortMin + (start + tried) % span)) { return _relayOn(bound, v6, advertised); };
+    if (let is T as found = open(terms.relayPortMin + (start + tried) % span)) { return found; };
     tried++;
   }
   null
+};
+
+/* A relay socket on the first free port of the configured range from a random one onwards, in the
+ * IPv6 family when V6, and its address as ADVERTISED; null when every port is taken. */
+let _relay = fn(terms: Terms, v6: Bool, advertised: Bytes): ?Relay {
+  match (_firstFree(terms, fn(port: I32): ?Socket { _bound(v6, port) })) {
+    null => null,
+    socket => _relayOn(socket, v6, advertised),
+  }
+};
+
+// The TCP relay LISTENER is, advertised at ADVERTISED.
+let _passiveOn = fn(listener: TcpListener, v6: Bool, advertised: Bytes): StreamRelay {
+  { listener, address: _advertisedAt(listener.port(), v6, advertised) }
+};
+
+// A TCP relay on the first free port, as _relay finds one. It is the only listener on its port.
+let _passive = fn(terms: Terms, v6: Bool, advertised: Bytes): ?StreamRelay {
+  let listen = fn(port: I32): ?TcpListener { try { Tcp.listen(v6 ? "::" : "0.0.0.0", port) } catch (_) { null } };
+
+  match (_firstFree(terms, listen)) {
+    null => null,
+    listener => _passiveOn(listener, v6, advertised),
+  }
 };
 
 /* As _relay on an even port, and with RESERVE the socket on the port after it as well, which
@@ -282,14 +353,16 @@ let _even = fn(terms: Terms, v6: Bool, advertised: Bytes, reserve: Bool): ?Tuple
 export let after = fn(seconds: I32): I64 { Process.now() + seconds as I64 * 1000 };
 
 /* Checks what an Allocate from PEER can be checked for on its own: 420 for attributes this server
- * does not act on, 400 and 442 for its transport, 400 for family, EVEN-PORT and RESERVATION-TOKEN
- * attributes that cannot go together and 440 for a family it has no address in, signed as
+ * does not act on, 400 and 442 for its transport, which TCP is only over a STREAM, 400 for family,
+ * EVEN-PORT and RESERVATION-TOKEN attributes that cannot go together, or that a TCP relay has no
+ * use for and 440 for a family it has no address in, signed as
  * LOGIN's request was. */
-export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Identity, ?login: Login): Check {
+export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Identity, stream: Bool, ?login: Login): Check {
   if (let is Bytes as unknown = refuseUnknown(message, identity, login)) { return Check.Refused(unknown); };
   let transport = _transport(message);
   if (transport == null) { return Check.Refused(refuse(message, 400, "Bad Request", identity, login)); };
-  if (transport != 17) { return Check.Refused(refuse(message, 442, "Unsupported Transport Protocol", identity, login)); };
+  if (transport != _UDP && (transport != _TCP || !stream)) { return Check.Refused(refuse(message, 442, "Unsupported Transport Protocol", identity, login)); };
+  let tcp = transport == _TCP;
 
   let requested = _requestedFamily(message);
   let additional = _additionalFamily(message);
@@ -301,6 +374,10 @@ export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Iden
   let even = _evenPort(message);
   let token = _token(message);
   let reserving = match (even) { null => false, reserve => reserve };
+
+  if (tcp && (even != null || token != null || additional != null || asksDontFragment(message))) {
+    return Check.Refused(refuse(message, 400, "Bad Request", identity, login));
+  };
 
   if ((even != null && token != null) || (additional != null && (reserving || token != null))
     || (token != null && (token as Bytes).len() != 8)) {
@@ -318,7 +395,7 @@ export let check = fn(message: Message, peer: Peer, terms: Terms, identity: Iden
     return Check.Refused(refuse(message, 440, "Address Family not Supported", identity, login));
   };
   let port = match (token) { null => match (even) { null => Port.Any, reserve => Port.Even(reserve) }, value => Port.Reserved(value) };
-  Check.Accepted({ wants, dual: additional != null, port, dontFragment: asksDontFragment(message) })
+  Check.Accepted({ tcp, wants, dual: additional != null, port, dontFragment: asksDontFragment(message) })
 };
 
 /* The relay PORT says in the family V6 selects, advertised at ADVERTISED, and with an even port
@@ -331,22 +408,30 @@ let _opened = fn(port: Port, terms: Terms, registry: Registry, v6: Bool, adverti
   }
 };
 
-/* Opens the UDP relays a checked Allocate from PEER asked for, advertised as PLAN says and counted
+/* Opens the UDP relays, or with PLAN.tcp the TCP ones, a checked Allocate from PEER asked for,
+ * advertised as PLAN says and counted
  * against LOGIN's quota under TOKEN; with an OWNER, REGISTRY finds them by their relay addresses.
  * The reply, and the allocation unless the reply is a refusal; freeing TOKEN undoes what either
  * left behind. A relay asked for with another that cannot be opened is left out and reported
  * with ADDRESS-ERROR-CODE. */
 export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, identity: Identity, registry: Registry,
   token: Bytes, stream: Bool, ?login: Login, ?owner: Process<Command>): Tuple<Bytes, ?Allocation> {
-  if (!claim(registry, token, _username(login))) { return (refuse(message, 486, "Allocation Quota Reached", identity, login), null); };
+  if (!claim(registry, token, usernameOf(login))) { return (refuse(message, 486, "Allocation Quota Reached", identity, login), null); };
 
   let tid = message.header.tid;
   let relays = Array.new<Relay>(0);
+  let streams = Array.new<StreamRelay>(0);
   let errors = Array.new<Attr>(0);
   let reservation: ?Bytes = null;
   let unsupported = false;
 
   for (want in plan.wants) {
+    if (plan.tcp) {
+      if (let is Bytes as ip = want.advertised) {
+        if (let is StreamRelay as found = _passive(terms, want.v6, ip)) { streams.push(found); };
+      };
+      continue;
+    };
     let family = want.v6 ? _IPV6 : _IPV4;
     let opened = match (want.advertised) { null => null, ip => _opened(plan.port, terms, registry, want.v6, ip) };
 
@@ -377,26 +462,29 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
     return (refuse(message, 420, "Unknown Attribute", identity, login, [encodeAttribute(DecodedAttr.UnknownAttributes([_DONT_FRAGMENT]), tid)]), null);
   };
 
-  if (relays.len() == 0) {
+  if (relays.len() == 0 && streams.len() == 0) {
     free(registry, token);
     return (match (plan.port) { Reserved(_) => refuse(message, 508, "Insufficient Capacity", identity, login), _ => _unavailable(message, terms, identity, login) }, null);
   };
 
   if (let is Process<Command> as allocation = owner) {
     for (relay in relays) { bind(registry, relay.address, allocation, token); }
+    for (relay in streams) { bind(registry, relay.address, allocation, token); }
   };
   let lifetime = _lifetime(_requested(message), terms);
   let attrs = relays.map(fn(relay: Relay): Attr { encodeAttribute(DecodedAttr.XorRelayedAddress(relay.address), tid) });
+  for (relay in streams) { attrs.push(encodeAttribute(DecodedAttr.XorRelayedAddress(relay.address), tid)); }
   attrs.push(encodeAttribute(DecodedAttr.XorMappedAddress(toAddress(peer.ip, peer.port) as Address), tid));
   attrs.push(encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), tid));
   if (let is Bytes as held = reservation) { attrs.push(Attr.ReservationToken(held)); };
   for (error in errors) { attrs.push(error); }
   let response = succeed(message, attrs, identity, login);
   (response, {
-    relays, allocateTid: tid, allocateReply: response, registry, token, terms, identity,
+    relays, streams, allocateTid: tid, allocateReply: response, registry, token, terms, identity,
     client: peer.ip, stream, dontFragment: plan.dontFragment, marked: plan.dontFragment, hops: -1, tclass: -1, lapses: after(lifetime), permissions: new HashMap<Bytes, I64>(),
     channels: new HashMap<I32, Tuple<Address, I64>>(), peers: new HashMap<Address, I32>(),
-    hairpins: new HashMap<Address, Owner>(),
+    hairpins: new HashMap<Address, Owner>(), owner: usernameOf(login), process: owner, held: new HashMap<I32, Held>(),
+    taken: new HashMap<I32, Process<SessionMessage>>(),
   })
 };
 
@@ -415,7 +503,7 @@ export let refresh = fn(allocation: Allocation, message: Message, ?login: Login)
   if (let is Bytes as unknown = refuseUnknown(message, identity, login)) { return (unknown, true); };
 
   if (let is I32 as family = _requestedFamily(message)) {
-    if (relayIn(allocation, family == _IPV6) == null || (family != _IPV4 && family != _IPV6)) {
+    if (relayAddress(allocation, family == _IPV6) == null || (family != _IPV4 && family != _IPV6)) {
       return (refuse(message, 443, "Peer Address Family Mismatch", identity, login), true);
     };
   };
@@ -432,4 +520,7 @@ export let refresh = fn(allocation: Allocation, message: Message, ?login: Login)
 export let teardown = fn(allocation: Allocation) {
   free(allocation.registry, allocation.token);
   for (relay in allocation.relays) { relay.socket.close(); }
+  for (relay in allocation.streams) { relay.listener.close(); }
+  for (id in allocation.held.keys()) { (allocation.held.get(id) as Held).stream.close(); }
+  for (id in allocation.taken.keys()) { (allocation.taken.get(id) as Process<SessionMessage>).stop(); }
 };

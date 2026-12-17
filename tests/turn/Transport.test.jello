@@ -10,7 +10,7 @@ import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
 import { Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, Message, Method } from packet.Stun;
 import { parse, Transport } from turn.Config;
-import { client, codeOf, decoded, identity, readMessage, start } from turn.Client;
+import { client, codeOf, decoded, identity, readMessage, relayedOf, start } from turn.Client;
 import type { Running, Secure } from turn.Listen;
 import { listen } from turn.Listen;
 import { start as startRegistry } from turn.Registry;
@@ -91,8 +91,10 @@ let testTls = fn(t: Test) {
   let reply = _overTls(stream, binding);
   T.equal(t, (reply.header.class, reply.header.method), (Class.Success, Method.Binding));
 
-  // A TCP relay is not offered over TLS, and the connection carries on.
-  T.equal(t, codeOf(_overTls(stream, tcpAllocate)), 442);
+  // A TCP relay is offered over TLS, a stream, and the connection carries on.
+  let relayed = _overTls(stream, tcpAllocate);
+  T.equal(t, relayed.header.class, Class.Success);
+  T.isTrue(t, relayedOf(relayed) != null);
   T.equal(t, _overTls(stream, binding).header.class, Class.Success);
   stream.close();
   open.stop();

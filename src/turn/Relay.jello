@@ -11,6 +11,7 @@ import type { Login } from turn.Auth;
 import type { Allocation, Plan, Relay, Terms } from turn.Allocate;
 import { open, reallocate, refresh, teardown } from turn.Allocate;
 import { relay, request, toClient, unreachable } from turn.Data;
+import { announce, lapse, takeHeld } from turn.Streams;
 import type { Registry } from turn.Registry;
 import { free } from turn.Registry;
 import type { Command } from turn.Session;
@@ -36,15 +37,18 @@ let _answer = fn(allocation: Allocation, message: Message, ?login: Login): Tuple
  * Refresh that deleted it, which is to follow its end. */
 let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<SessionMessage>): ?Bytes {
   let sources = allocation.relays.map(fn(relay: Relay): Source { Wait.udp(relay.socket) });
+  let udp = sources.len();
+  for (relay in allocation.streams) { sources.push(Wait.listener(relay.listener)); }
   let tell = fn(data: ?Bytes) { if (let is Bytes as reply = data) { session.send(SessionMessage.Reply(reply)); }; };
 
   while (true) {
     let left = allocation.lapses - Process.now();
     if (left <= 0) { return null; };
+    let due = allocation.held.size() > 0 ? lapse(allocation) : -1 as I64;
 
-    match (try { Wait.any(sources, inbox, left as I32) } catch (_) { return null; }) {
+    match (try { Wait.any(sources, inbox, (due >= 0 && due < left ? due : left) as I32) } catch (_) { return null; }) {
       Timeout => null,
-      Socket(index) => {
+      Socket(index) => if (index >= udp) { tell(announce(allocation, index - udp)); } else {
         let datagram = try { allocation.relays[index].socket.receiveWithin(65536, 0) } catch (_) { return null; };
 
         if (let is Datagram as received = datagram) {
@@ -60,6 +64,8 @@ let _serve = fn(allocation: Allocation, inbox: Inbox<Command>, session: Process<
       },
       Message(Relay(target, data, ttl, tos)) => relay(allocation, target, data, ttl, tos),
       Message(Hairpin(source, data)) => tell(toClient(allocation, source, data)),
+      Message(Bind(id, username, session, reply)) => reply.send(takeHeld(allocation, id, username, session)),
+      Message(Released(id)) => allocation.taken.remove(id),
       Unreachable(error) => {
         if (let is Address as peer = toAddress(Udp.ipOf(error.address), Udp.portOf(error.address))) {
           tell(unreachable(allocation, peer, error.kind, error.code, error.data));

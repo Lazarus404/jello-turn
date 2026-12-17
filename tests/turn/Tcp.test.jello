@@ -1,0 +1,204 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.crypto.Random as Random;
+import std.net.Tcp as Tcp;
+import type { Stream } from std.net.Tcp;
+import type { Config } from turn.Config;
+import { parse, Transport } from turn.Config;
+import type { Allocation } from turn.Allocate;
+import { after, check, open, teardown, termsOf } from turn.Allocate;
+import { relay, request } from turn.Data;
+import { connectionOf, lapse } from turn.Streams;
+import { Target } from turn.Session;
+import { listen } from turn.Listen;
+import type { Running } from turn.Listen;
+import { find, Owner, start } from turn.Registry;
+import { client, codeOf, decoded, identity, login, readMessage, relayedOf } from turn.Client;
+import {
+  Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, Message, Method,
+} from packet.Stun;
+
+let tid = Bytes.fromHex("b7e7a701bc34d686fa87dfae");
+
+let _config = fn(): Config { parse("relay_port_min: 51450\nrelay_port_max: 51459\n") };
+
+let _encoded = fn(method: Method, attrs: Array<DecodedAttr>): Bytes {
+  encodeMessage({ method, class: Class.Request, length: 0, tid, rest: "", classicCookie: null },
+    attrs.map(fn(value: DecodedAttr): Attr { encodeAttribute(value, tid) }), null) as Bytes
+};
+
+let _serve = fn(): Running {
+  listen({ transport: Transport.Tcp, secure: false, host: "127.0.0.1", port: 0 }, _config(), identity, null, start(0), null)
+};
+
+// Sends REQUEST on STREAM and gives the reply.
+let _ask = fn(stream: Stream, request: Bytes): Message {
+  stream.write(request);
+  decoded(readMessage(stream, 2000))
+};
+
+let _connectionId = fn(message: Message): I32 { connectionOf(message) ?? -1 };
+
+let _bytes = fn(stream: Stream, length: I32): Bytes {
+  let out = "";
+  let more = true;
+
+  while (more && out.len() < length) {
+    let chunk = stream.readWithin(64, 2000) ?? "";
+    out += chunk;
+    more = chunk.len() > 0;
+  }
+  out
+};
+
+/* A client's control connection with a TCP allocation on a running server, with a permission for
+ * the loopback, and the relay's port. */
+let _allocated = fn(t: Test, open: Running): Tuple<Stream, I32> {
+  let control = Tcp.connect("127.0.0.1", open.port);
+  let reply = _ask(control, _encoded(Method.Allocate, [DecodedAttr.RequestedTransport(6)]));
+  T.equal(t, reply.header.class, Class.Success);
+  let port = match (relayedOf(reply) as Address) { V4(port, _) => port, V6(port, _) => port };
+  let peer = Address.V4(1, Bytes.fromHex("7f000001"));
+  T.equal(t, _ask(control, _encoded(Method.CreatePerm, [DecodedAttr.XorPeerAddress(peer)])).header.class, Class.Success);
+  (control, port)
+};
+
+/* The ConnectionBind for ID, sent on a new connection to the server, and that connection with the
+ * reply it was given. */
+let _bind = fn(open: Running, id: I32, after: Bytes): Tuple<Stream, Message> {
+  let data = Tcp.connect("127.0.0.1", open.port);
+  data.write(_encoded(Method.ConnectionBind, [DecodedAttr.ConnectionId(id)]) + after);
+  (data, decoded(readMessage(data, 2000)))
+};
+
+/* A peer's connection to a TCP relay is announced to its client, who takes it on a connection of
+ * its own, and then the two carry each other's bytes, those sent straight after the request
+ * too. */
+let testConnectionBind = fn(t: Test) {
+  let open = _serve();
+  let (control, port) = _allocated(t, open);
+  let peer = Tcp.connect("127.0.0.1", port);
+  let attempt = decoded(readMessage(control, 2000));
+  T.equal(t, (attempt.header.class, attempt.header.method), (Class.Indication, Method.ConnectionAttempt));
+  let id = _connectionId(attempt);
+  T.isTrue(t, id != -1);
+  T.isTrue(t, attempt.first(fn(value: DecodedAttr): Bool { if (let XorPeerAddress(_) = value) { true } else { false } }) != null);
+
+  peer.write("early");
+  let (data, bound) = _bind(open, id, "first");
+  T.equal(t, (bound.header.class, bound.header.method), (Class.Success, Method.ConnectionBind));
+  T.equal(t, _bytes(peer, 5), "first");
+  T.equal(t, _bytes(data, 5), "early");
+  data.write("to peer");
+  T.equal(t, _bytes(peer, 7), "to peer");
+  peer.write("to client");
+  T.equal(t, _bytes(data, 9), "to client");
+
+  // The id is spent, and ending one side ends the other.
+  T.equal(t, codeOf(_bind(open, id, "").1), 400);
+  peer.close();
+  T.equal(t, data.read(64), "");
+  data.close();
+  control.close();
+  open.stop();
+};
+
+// A peer without a permission is closed, and its client is told nothing.
+let testNoPermission = fn(t: Test) {
+  let open = _serve();
+  let control = Tcp.connect("127.0.0.1", open.port);
+  let reply = _ask(control, _encoded(Method.Allocate, [DecodedAttr.RequestedTransport(6)]));
+  let port = match (relayedOf(reply) as Address) { V4(port, _) => port, V6(port, _) => port };
+  let peer = Tcp.connect("127.0.0.1", port);
+  T.equal(t, peer.read(64), "");
+  T.isNull(t, readMessage(control, 200));
+  peer.close();
+  control.close();
+  open.stop();
+};
+
+/* A ConnectionBind needs a connection id that is held, and a connection with no allocation of its
+ * own. */
+let testBindRefused = fn(t: Test) {
+  let open = _serve();
+  let (control, _) = _allocated(t, open);
+  T.equal(t, codeOf(_bind(open, 12345, "").1), 400);
+  T.equal(t, codeOf(_ask(control, _encoded(Method.ConnectionBind, [DecodedAttr.ConnectionId(12345)]))), 400);
+  T.equal(t, codeOf(_ask(control, _encoded(Method.ConnectionBind, []))), 400);
+  control.close();
+  open.stop();
+};
+
+// The checked and opened TCP allocation a client at CLIENT is given on a stream.
+let _tcpAllocation = fn(): Allocation {
+  let terms = termsOf(_config());
+  let message = decoded(_encoded(Method.Allocate, [DecodedAttr.RequestedTransport(6)]));
+  let plan = match (check(message, client, terms, identity, true, login)) { Accepted(plan) => plan, Refused(_) => { throw "refused"; } };
+  let (_, allocation) = open(message, client, plan, terms, identity, start(0), Random.bytes(8), true, login);
+  allocation as Allocation
+};
+
+/* A TCP relay takes CreatePermission but no ChannelBind, and drops what a Send indication
+ * carries. */
+let testNoChannels = fn(t: Test) {
+  let held = _tcpAllocation();
+  T.equal(t, held.relays.len(), 0);
+  T.equal(t, held.streams.len(), 1);
+  let at = Address.V4(9, Bytes.fromHex("7f000001"));
+  T.equal(t, decoded(request(held, decoded(_encoded(Method.CreatePerm, [DecodedAttr.XorPeerAddress(at)])), login)).header.class, Class.Success);
+  T.equal(t, codeOf(decoded(request(held, decoded(_encoded(Method.ChannelBind, [DecodedAttr.ChannelNumber(0x4000), DecodedAttr.XorPeerAddress(at)])), login))), 400);
+  relay(held, Target.Peer(at, false), "dropped", -1, -1);
+  teardown(held);
+};
+
+// A TCP relay is only over a stream, and takes no even port, reservation or additional family.
+let testTcpChecks = fn(t: Test) {
+  let terms = termsOf(_config());
+
+  let refused = fn(attrs: Array<DecodedAttr>, stream: Bool): I32 {
+    let message = decoded(_encoded(Method.Allocate, [DecodedAttr.RequestedTransport(6)].appendFrom(attrs, 0)));
+    match (check(message, client, terms, identity, stream, login)) { Refused(reply) => codeOf(decoded(reply)), Accepted(_) => 0 }
+  };
+  T.equal(t, refused([], false), 442);
+  T.equal(t, refused([], true), 0);
+  T.equal(t, refused([DecodedAttr.EvenPort(false)], true), 400);
+  T.equal(t, refused([DecodedAttr.AdditionalAddressFamily(2)], true), 400);
+};
+
+// A peer connection nobody takes is closed once it has been held for its time, and forgotten.
+let testHeldLapses = fn(t: Test) {
+  let held = _tcpAllocation();
+  let listener = Tcp.listen("127.0.0.1", 0);
+  let outer = Tcp.connect("127.0.0.1", listener.port());
+  let inner = listener.accept();
+  held.held.set(7, { peer: Address.V4(1, Bytes.fromHex("7f000001")), stream: inner, ends: 0 as I64 });
+  T.equal(t, lapse(held), -1 as I64);
+  T.equal(t, held.held.size(), 0);
+  T.equal(t, outer.read(64), "");
+  outer.close();
+
+  // What it still holds is closed with it.
+  let waiting = Tcp.connect("127.0.0.1", listener.port());
+  held.held.set(8, { peer: Address.V4(1, Bytes.fromHex("7f000001")), stream: listener.accept(), ends: after(30) });
+  teardown(held);
+  T.equal(t, waiting.read(64), "");
+  waiting.close();
+  listener.close();
+};
+
+// Ending an allocation ends the connections it has taken.
+let testAllocationEnds = fn(t: Test) {
+  let open = _serve();
+  let (control, port) = _allocated(t, open);
+  let peer = Tcp.connect("127.0.0.1", port);
+  let id = _connectionId(decoded(readMessage(control, 2000)));
+  let (data, _) = _bind(open, id, "");
+  control.close();
+  T.equal(t, data.read(64), "");
+  T.equal(t, peer.read(64), "");
+  data.close();
+  peer.close();
+  open.stop();
+};

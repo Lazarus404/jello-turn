@@ -1,5 +1,7 @@
 package turn;
 
+import type { Process, Reply } from std.concurrent.Process;
+import type { Stream } from std.net.Tcp;
 import type { Address, Message } from packet.Stun;
 import type { Login } from turn.Auth;
 
@@ -10,12 +12,19 @@ export enum SessionMessage { Reply(data: Bytes); Ended; }
  * whether it is to go with the don't-fragment bit set. */
 export enum Target { Channel(number: I32); Peer(address: Address, dontFragment: Bool); }
 
+/* The answer to a ConnectionBind: the peer's stream, which is then the asker's; or why there is
+ * none, as an unknown or lapsed connection id, or credentials that are not the allocation's. */
+export enum Bound { Taken(stream: Stream); Unknown; Wrong; }
+
 /* What an allocation is sent: a request from its client with the login it was checked with, data
  * from the client to relay with the TTL and TOS the client's datagram arrived with (each -1 when
- * it gave none, as a stream's never does), or data another of this server's relays, at SOURCE,
- * sent it. */
+ * it gave none, as a stream's never does), data another of this server's relays, at SOURCE, sent
+ * it, a ConnectionBind from the session SESSION, of a connection that USERNAME was checked as,
+ * for the peer connection ID, or that the session of connection ID has ended. */
 export enum Command {
   Request(message: Message, login: ?Login);
   Relay(target: Target, data: Bytes, ttl: I32, tos: I32);
   Hairpin(source: Address, data: Bytes);
+  Bind(id: I32, username: ?Bytes, session: Process<SessionMessage>, reply: Reply<Bound>);
+  Released(id: I32);
 }

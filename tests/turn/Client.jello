@@ -24,7 +24,7 @@ export let client: Peer = { ip: Bytes.fromHex("7f000001"), port: 50000, localIp:
 
 /* What an Allocate from the client is given: one IPv4 relay, advertised where the client reached
  * the server. */
-export let ipv4: Plan = { wants: [{ v6: false, advertised: client.localIp }], dual: false, port: Port.Any, dontFragment: false };
+export let ipv4: Plan = { wants: [{ v6: false, advertised: client.localIp }], dual: false, port: Port.Any, dontFragment: false, tcp: false };
 
 // The credentials alice signs with, keyed "key".
 export let login: Login = { credentials: { username: "alice", key: "key" }, integrity: IntegrityKind.Sha1 };

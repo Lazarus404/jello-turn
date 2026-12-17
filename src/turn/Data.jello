@@ -7,7 +7,7 @@ import std.net.Ip as Ip;
 import std.concurrent.Process as Process;
 import type { Login } from turn.Auth;
 import type { Allocation, Relay, Terms } from turn.Allocate;
-import { after, asksDontFragment, isV6, refuse, refuseUnknown, relayIn, succeed } from turn.Allocate;
+import { after, asksDontFragment, isTcp, isV6, refuse, refuseUnknown, relayAddress, relayIn, succeed } from turn.Allocate;
 import { find, Owner } from turn.Registry;
 import { Command, Target } from turn.Session;
 import type { Identity } from turn.Stun;
@@ -131,7 +131,8 @@ let _local = fn(allocation: Allocation, peer: Address): Bool {
 
 /* Answers a CreatePermission or ChannelBind for ALLOCATION, signed as LOGIN's request was: 400 for
  * a request missing what it needs or binding what is bound to another, 443 for a peer in a
- * family ALLOCATION has no relay in, and 403 for a forbidden one. */
+ * family ALLOCATION has no relay in, and 403 for a forbidden one; a TCP allocation takes no
+ * ChannelBind. */
 export let request = fn(allocation: Allocation, message: Message, ?login: Login): Bytes {
   let identity = allocation.identity;
   if (let is Bytes as unknown = refuseUnknown(message, identity, login)) { return unknown; };
@@ -139,14 +140,15 @@ export let request = fn(allocation: Allocation, message: Message, ?login: Login)
   let binding = message.header.method == Method.ChannelBind;
   let channel = binding ? _channel(message) : null;
 
-  if (peers.len() == 0 || (binding && channel == null)) {
+  // A TCP relay carries no channels.
+  if (peers.len() == 0 || (binding && (channel == null || isTcp(allocation)))) {
     return refuse(message, 400, "Bad Request", identity, login);
   };
 
   for (peer in peers) {
-    match (relayIn(allocation, isV6(peer))) {
+    match (relayAddress(allocation, isV6(peer))) {
       null => { return refuse(message, 443, "Peer Address Family Mismatch", identity, login); },
-      relay => if (forbidden(peer, relay.address, allocation.client, allocation.terms, identity)) {
+      address => if (forbidden(peer, address, allocation.client, allocation.terms, identity)) {
         return refuse(message, 403, "Forbidden", identity, login);
       },
     };
@@ -229,8 +231,10 @@ let _carry = fn(allocation: Allocation, peer: Address, ttl: I32, tos: I32) {
 };
 
 /* Relays DATA from ALLOCATION's client to TARGET's peer, silently dropping it when the channel is
- * unbound or the peer has no permission. TTL and TOS are those its datagram arrived with. */
+ * unbound or the peer has no permission, and always on a TCP allocation. TTL and TOS are those
+ * its datagram arrived with. */
 export let relay = fn(allocation: Allocation, target: Target, data: Bytes, ttl: I32, tos: I32) {
+  if (isTcp(allocation)) { return; };
   let (peer, dontFragment) = match (target) { Channel(number) => (channelPeer(allocation, number), false), Peer(address, flag) => (address, flag) };
 
   if (let is Address as to = peer) {

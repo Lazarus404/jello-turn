@@ -1,6 +1,8 @@
 package turn;
 
-import type { Exit, Process } from std.concurrent.Process;
+import std.concurrent.Process as Process;
+import type { Exit, Process, Reply } from std.concurrent.Process;
+import type { Stream } from std.net.Tcp;
 import type { Config as DtlsConfig } from std.net.Dtls;
 import type { Config as TlsConfig } from std.net.Tls;
 import type { Arrival, Peer, Server, Service, Session } from quiver.Sockets;
@@ -13,18 +15,20 @@ import type { ChannelData } from packet.Stun;
 import { Class, decodeChannelData, decodeMessage, frameLength, Message, MessageResult, Method } from packet.Stun;
 import type { Config, Listener } from turn.Config;
 import { Transport } from turn.Config;
-import type { Auth, Login } from turn.Auth;
+import type { Auth, Credentials, Login } from turn.Auth;
 import { authenticate, Verdict } from turn.Auth;
 import std.sys.Date as Date;
 import type { Identity } from turn.Stun;
 import { binding, reply } from turn.Stun;
 import type { Terms } from turn.Allocate;
-import { check, Check, refuse, termsOf } from turn.Allocate;
+import { check, Check, refuse, succeed, termsOf, usernameOf } from turn.Allocate;
 import type { Registry } from turn.Registry;
+import { Owner, resolve } from turn.Registry;
+import { connectionOf, join } from turn.Streams;
 import { sendOf } from turn.Data;
 import { start } from turn.Relay;
 import type { SessionMessage } from turn.Session;
-import { Command, Target } from turn.Session;
+import { Bound, Command, Target } from turn.Session;
 
 // The TLS and DTLS configs every secure listener shares.
 export typedef Secure = {
@@ -50,6 +54,23 @@ let _decode = fn(raw: Bytes): Packet {
   match (decodeChannelData(raw)) { null => Packet.Stun(decodeMessage(raw)), data => Packet.Channel(data) }
 };
 
+// Whether a request is allowed, with the login it was checked with, or refused, with the reply.
+enum _Checked { Denied(reply: Bytes); Granted(login: ?Login); }
+
+/* Checks MESSAGE, from a client at IP, against AUTH when there is one, as the credentials STORED,
+ * if
+ * any, it began with allow. */
+let _checked = fn(auth: ?Auth, message: Message, ip: Bytes, ?stored: Credentials): _Checked {
+  if (let is Auth as checker = auth) {
+    match (authenticate(checker, message, ip, Date.now().time / 1000, stored)) {
+      Refused(reply) => _Checked.Denied(reply),
+      Allowed(credentials, integrity) => _Checked.Granted({ credentials, integrity }),
+    }
+  } else {
+    _Checked.Granted(null)
+  }
+};
+
 /* Answers each STUN request on its own, hands everything for an allocation to the allocation's
  * process, which answers through the session, and ignores everything else. A client's Allocate is
  * checked with its credentials, against AUTH when there is one, and as far as it can be on its
@@ -65,18 +86,18 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
       // What the client's latest datagram arrived with.
       let ttl = -1;
       let tos = -1;
+      // The peer connection a ConnectionBind took, and the allocation and id it came from.
+      let taken: ?Stream = null;
+      let holder: ?Process<Command> = null;
+      let connection = 0;
 
       // The reply to MESSAGE, a request for an allocation, unless its allocation is to answer it.
       let answer = fn(message: Message): Action {
         let login: ?Login = null;
 
-        if (let is Auth as checker = auth) {
-          let stored = match (owner) { null => null, value => value.credentials };
-
-          match (authenticate(checker, message, peer.ip, Date.now().time / 1000, stored)) {
-            Refused(reply) => { return Action.Reply(reply); },
-            Allowed(credentials, integrity) => login = { credentials, integrity },
-          };
+        match (_checked(auth, message, peer.ip, match (owner) { null => null, value => value.credentials })) {
+          Denied(reply) => { return Action.Reply(reply); },
+          Granted(granted) => login = granted,
         };
 
         if (let is Process<Command> as current = allocation) {
@@ -85,12 +106,46 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
         };
         if (message.header.method != Method.Allocate) { return Action.Reply(refuse(message, 437, "Allocation Mismatch", identity, login)); };
 
-        match (check(message, peer, terms, identity, login)) {
+        match (check(message, peer, terms, identity, stream, login)) {
           Refused(reply) => Action.Reply(reply),
           Accepted(plan) => {
             owner = login;
             allocation = start(message, peer, plan, terms, identity, registry, stream, session, login);
             Action.Continue
+          },
+        }
+      };
+
+      /* A ConnectionBind: this connection takes the peer connection its id names, and so is joined
+       * to it, which only a stream can be and only one with no allocation of its own. */
+      let bind = fn(message: Message): Action {
+        if (!stream || allocation != null) { return Action.Reply(refuse(message, 400, "Bad Request", identity, null)); };
+        let login: ?Login = null;
+
+        match (_checked(auth, message, peer.ip, null)) {
+          Denied(reply) => { return Action.Reply(reply); },
+          Granted(granted) => login = granted,
+        };
+        let id = connectionOf(message);
+        let found = match (id) { null => Owner.Nobody, value => resolve(registry, value) };
+
+        match (found) {
+          Nobody => Action.Reply(refuse(message, 400, "Bad Request", identity, login)),
+          Allocation(process) => {
+            let bound = Process.callWithin(process, 5000, fn(reply: Reply<Bound>): Command {
+              Command.Bind(id as I32, usernameOf(login), session, reply)
+            });
+
+            match (bound) {
+              Taken(held) => {
+                taken = held;
+                holder = process;
+                connection = id as I32;
+                Action.Handover(succeed(message, [], identity, login))
+              },
+              Wrong => Action.Reply(refuse(message, 441, "Wrong Credentials", identity, login)),
+              _ => Action.Reply(refuse(message, 400, "Bad Request", identity, login)),
+            }
           },
         }
       };
@@ -114,6 +169,7 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
             };
             return Action.Continue;
           };
+          if (class == Class.Request && method == Method.ConnectionBind) { return bind(message); };
           let served = match (method) { Allocate => true, Refresh => true, CreatePerm => true, ChannelBind => true, _ => false };
           class == Class.Request && served ? answer(message) : Action.Continue
         },
@@ -128,12 +184,18 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
           }
         },
         // The session's end, however it comes, ends its allocation, which frees what it holds.
-        close: fn() { if (let is Process<Command> as current = allocation) { current.stop(); }; },
+        close: fn() {
+          if (let is Process<Command> as current = allocation) { current.stop(); };
+          if (let is Process<Command> as origin = holder) { origin.send(Command.Released(connection)); };
+        },
         // A session with an allocation lasts as long as the allocation, however quiet its peer.
         holds: fn(): Bool { allocation != null },
         arrived: fn(arrival: Arrival) {
           ttl = arrival.ttl;
           tos = arrival.tos;
+        },
+        handover: fn(client: Stream, rest: Bytes) {
+          if (let is Stream as peerStream = taken) { join(client, peerStream, rest); };
         },
       }
     },

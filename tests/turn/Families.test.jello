@@ -43,7 +43,7 @@ let _allocate = fn(attrs: Array<DecodedAttr>, at: Peer, config: Config, ?registr
   let message = decoded(_encoded(Method.Allocate, [DecodedAttr.RequestedTransport(17)].appendFrom(attrs, 0)));
   let terms = termsOf(config);
 
-  match (check(message, at, terms, identity, login)) {
+  match (check(message, at, terms, identity, false, login)) {
     Refused(reply) => (decoded(reply), null),
     Accepted(plan) => {
       let (reply, allocation) = open(message, at, plan, terms, identity, registry ?? start(0), Random.bytes(8), false, login);
@@ -235,7 +235,7 @@ let testRegistryRelays = fn(t: Test) {
   let owner = Process.spawn<Command>(fn(inbox: Inbox<Command>) { inbox.receive(); });
   let message = decoded(_encoded(Method.Allocate, [DecodedAttr.RequestedTransport(17), DecodedAttr.AdditionalAddressFamily(2)]));
   let terms = termsOf(_config("server_ip: 192.0.2.7\nserver_ip6: 2001:db8::7\n"));
-  let plan = match (check(message, client, terms, identity, login)) { Accepted(plan) => plan, Refused(_) => { throw "refused"; } };
+  let plan = match (check(message, client, terms, identity, false, login)) { Accepted(plan) => plan, Refused(_) => { throw "refused"; } };
   let allocation = open(message, client, plan, terms, identity, registry, "token", false, login, owner).1 as Allocation;
   let owned = fn(address: Address): Bool { match (find(registry, address)) { Allocation(_) => true, Nobody => false } };
 
