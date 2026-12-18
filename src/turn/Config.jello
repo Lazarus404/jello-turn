@@ -54,7 +54,10 @@ export typedef Config = {
   let certificates: ?Certificates;
   let users: Array<User>;
   let sharedSecret: Bytes;
+  /* The 32 bytes access tokens are sealed under, or empty when there are none, and where an
+   * authorization server is, which clients are told when they have no token. */
   let accessTokenKey: Bytes;
+  let accessTokenUri: Bytes;
   let serverName: Bytes;
   let quota: I32;
   let relayPortMin: I32;
@@ -190,6 +193,11 @@ export let parse = fn(text: Bytes): Config {
 
   if ((otherIp == "") != (otherPort == 0)) { throw "Config: other_ip and other_port go together"; };
 
+  let tokenHex = _string(root, "", "access_token_key", "");
+  let tokenKey = try { Bytes.fromHex(tokenHex) } catch (_) { throw "Config: access_token_key must be hexadecimal"; };
+
+  if (tokenKey.len() != 0 && tokenKey.len() != 32) { throw "Config: access_token_key must be 64 hexadecimal digits"; };
+
   let config: Config = {
     realm: _string(root, "", "realm", "turn"),
     serverIp: _ip(root, "server_ip", parseV4, "IPv4"),
@@ -199,7 +207,8 @@ export let parse = fn(text: Bytes): Config {
       { name: _string(map, "user.", "name", null), password: _string(map, "user.", "password", null) }
     }),
     sharedSecret: _string(root, "", "shared_secret", ""),
-    accessTokenKey: _string(root, "", "access_token_key", ""),
+    accessTokenKey: tokenKey,
+    accessTokenUri: _string(root, "", "access_token_uri", ""),
     serverName: _string(root, "", "server_name", "jello-turn"),
     quota: _int(root, "", "quota", 0, 0, _MAX),
     relayPortMin: _port(root, "", "relay_port_min", 49152),

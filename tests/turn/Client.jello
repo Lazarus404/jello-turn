@@ -27,7 +27,7 @@ export let client: Peer = { ip: Bytes.fromHex("7f000001"), port: 50000, localIp:
 export let ipv4: Plan = { wants: [{ v6: false, advertised: client.localIp }], dual: false, port: Port.Any, dontFragment: false, tcp: false };
 
 // The credentials alice signs with, keyed "key".
-export let login: Login = { credentials: { username: "alice", key: "key" }, integrity: IntegrityKind.Sha1 };
+export let login: Login = { credentials: { username: "alice", key: "key", expires: null }, integrity: IntegrityKind.Sha1 };
 
 // A server listening on HOST at a port of its own choosing, needing credentials only with AUTH.
 export let start = fn(transport: Transport, host: Bytes, ?auth: Auth): Running {

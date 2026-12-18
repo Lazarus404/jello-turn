@@ -53,6 +53,9 @@ export let binding = fn(peer: Peer, identity: Identity): Binding {
   { mapped, fixed, software }
 };
 
+// An ACCESS-TOKEN, which a server that does not take them does not understand.
+export let isAccessToken = fn(attr: Attr): Bool { if (let AccessToken(_) = attr) { true } else { false } };
+
 // RFC 5780's CHANGE-REQUEST, PADDING and RESPONSE-PORT, which this server does not act on yet.
 let _unhandled = fn(attr: Attr): Bool {
   match (attr) { ChangeRequest(_) => true, Padding(_) => true, ResponsePort(_) => true, _ => false }

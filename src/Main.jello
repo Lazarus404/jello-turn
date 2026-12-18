@@ -9,7 +9,7 @@ import { loadConfig } from turn.Config;
 import { secured, watch } from turn.Certs;
 import { listen } from turn.Listen;
 import type { Identity } from turn.Stun;
-import type { Auth } from turn.Auth;
+import type { Auth, Tokens } from turn.Auth;
 import { start } from turn.Auth;
 import type { Registry } from turn.Registry;
 import { start as startRegistry } from turn.Registry;
@@ -42,8 +42,9 @@ let _run = fn(listener: Listener, config: Config, identity: Identity, auth: ?Aut
 
 let _start = fn(config: Config) {
   let identity: Identity = { software: config.serverName, serverIp: config.serverIp, serverIp6: config.serverIp6 };
-  let open = config.users.len() == 0 && config.sharedSecret == "";
-  let auth = open ? null : start(config.realm, config.users, config.sharedSecret, identity);
+  let tokens: ?Tokens = config.accessTokenKey == "" ? null : { key: config.accessTokenKey, server: config.serverName, uri: config.accessTokenUri };
+  let open = config.users.len() == 0 && config.sharedSecret == "" && tokens == null;
+  let auth = open ? null : start(config.realm, config.users, config.sharedSecret, identity, tokens);
   let registry = startRegistry(config.quota);
   let children = config.listeners.map(fn(listener: Listener): Child {
     new Child("listener", fn() { _run(listener, config, identity, auth, registry); }, Restart.Permanent)

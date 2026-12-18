@@ -6,27 +6,39 @@ import std.crypto.Hash as Hash;
 import std.crypto.Random as Random;
 import type { User } from turn.Config;
 import type { Identity } from turn.Stun;
-import { failure } from turn.Stun;
+import { failure, isAccessToken, unknownTypes } from turn.Stun;
+import { verify } from turn.Token;
 import {
   Attr, checkIntegrity, DecodedAttr, encodeAttribute, IntegrityKind, Message, longTermKey, userhash,
 } from packet.Stun;
 
+/* How access tokens are checked: the key they are sealed under, the server name they are made
+ * for and where the authorization server is, which is not told to clients when it is empty. */
+export typedef Tokens = {
+  let key: Bytes;
+  let server: Bytes;
+  let uri: Bytes;
+};
+
 /* What requests are checked against: each user's MD5 and SHA-256 keys by name, names by
- * USERHASH, the TURN REST shared secret, and the random key, new on each start, that signs
- * nonces. */
+ * USERHASH, the TURN REST shared secret, the access tokens when they are accepted, and the
+ * random key, new on each start, that signs nonces. */
 export typedef Auth = {
   let realm: Bytes;
   let software: Attr;
   let keys: HashMap<Bytes, Tuple<Bytes, Bytes>>;
   let names: HashMap<Bytes, Bytes>;
   let sharedSecret: Bytes;
+  let tokens: ?Tokens;
   let nonceKey: Bytes;
 };
 
-// Who an authenticated request came from, and the long-term key its integrity was checked with.
+/* Who an authenticated request came from, the key its integrity was checked with, and when, in
+ * seconds, the credentials stop being good, which a user's never do. */
 export typedef Credentials = {
   let username: Bytes;
   let key: Bytes;
+  let expires: ?I64;
 };
 
 // The credentials a request was authenticated with, whose key and integrity kind sign its response.
@@ -41,9 +53,9 @@ export enum Verdict {
   Refused(reply: Bytes);
 }
 
-/* The credentials of USERS, of whom one with an empty password has none, and of the TURN REST
- * SHARED SECRET. */
-export let start = fn(realm: Bytes, users: Array<User>, sharedSecret: Bytes, identity: Identity): Auth {
+/* The credentials of USERS, of whom one with an empty password has none, of the TURN REST
+ * SHARED SECRET, and of the access TOKENS. */
+export let start = fn(realm: Bytes, users: Array<User>, sharedSecret: Bytes, identity: Identity, ?tokens: Tokens): Auth {
   let keys = new HashMap<Bytes, Tuple<Bytes, Bytes>>();
   let names = new HashMap<Bytes, Bytes>();
 
@@ -53,7 +65,7 @@ export let start = fn(realm: Bytes, users: Array<User>, sharedSecret: Bytes, ide
     if (md5 != null && sha256 != null) { keys.set(user.name, (md5 as Bytes, sha256 as Bytes)); };
     if (let is Bytes as hash = userhash(user.name, realm)) { names.set(hash, user.name); };
   }
-  { realm, software: Attr.Software(identity.software), keys, names, sharedSecret, nonceKey: Random.bytes(32) }
+  { realm, software: Attr.Software(identity.software), keys, names, sharedSecret, tokens, nonceKey: Random.bytes(32) }
 };
 
 // The nonce cookie, whose flags offer PASSWORD-ALGORITHMS (bit 0) and USERHASH (bit 1).
@@ -87,32 +99,50 @@ let _echoed = fn(algorithms: ?Attr, algorithm: ?Attr): Bool {
   (algorithms == null && algorithm == null) || (algorithms == _ALGORITHMS && (algorithm == _MD5 || algorithm == _SHA256))
 };
 
-/* The key of NAME. A TURN REST name is "<expiry>:<id>", whose password is
+/* The key of NAME, and when it expires. A TURN REST name is "<expiry>:<id>", whose password is
  * Base64(HMAC-SHA1(secret, name)) until the expiry; it is never looked up as a user. */
-let _key = fn(auth: Auth, name: Bytes, sha256: Bool, now: I64): ?Bytes {
+let _key = fn(auth: Auth, name: Bytes, sha256: Bool, now: I64): ?Tuple<Bytes, ?I64> {
   let parts = auth.sharedSecret == "" ? [name] : name.split(":");
   let expiry: ?I64 = parts.len() < 2 ? null : try { Integer.parse(parts[0]) } catch (_) { null };
 
   match (expiry) {
-    null => match (auth.keys.get(name)) { null => null, pair => sha256 ? pair.1 : pair.0 },
+    null => match (auth.keys.get(name)) { null => null, pair => (sha256 ? pair.1 : pair.0, null) },
     seconds => {
       if (seconds <= now) { return null; };
-      longTermKey(name, auth.realm, Hash.hmac("sha1", auth.sharedSecret, name).toBase64(), sha256)
+      let key = longTermKey(name, auth.realm, Hash.hmac("sha1", auth.sharedSecret, name).toBase64(), sha256);
+      key == null ? null : (key as Bytes, seconds)
     },
   }
 };
 
 let _credentials = fn(auth: Auth, name: ?Bytes, sha256: Bool, now: I64): ?Credentials {
   let username = match (name) { null => { return null; }, value => value };
-  let key = match (_key(auth, username, sha256, now)) { null => { return null; }, value => value };
-  { username, key }
+  let found = match (_key(auth, username, sha256, now)) { null => { return null; }, value => value };
+  { username, key: found.0, expires: found.1 }
 };
 
-// The refusal of MESSAGE; a 401 or 438 challenges with a fresh nonce for IP.
+/* The refusal of MESSAGE; a 401 or 438 challenges with a fresh nonce for IP, and a 401 says
+ * where tokens come from when it is known. */
 let _refuse = fn(auth: Auth, message: Message, ip: Bytes, now: I64, code: I32, reason: Bytes): Verdict {
   let challenge = code == 401 || code == 438;
   let attrs = challenge ? [Attr.Realm(auth.realm), Attr.Nonce(nonce(auth, ip, now)), _ALGORITHMS] : [];
+
+  if (code == 401) {
+    if (let is Tokens as tokens = auth.tokens) {
+      if (tokens.uri != "") { attrs.push(Attr.ThirdPartyAuthorization(tokens.uri)); };
+    };
+  };
   Verdict.Refused(failure(message, code, reason, attrs, auth.software))
+};
+
+/* The credentials the access TOKEN gives NAME, whose key is the MAC key it holds, when it is one
+ * this server made and is still good. A token names no one, so its holder picks NAME, which may
+ * not be a user of this server's: allocations are counted against the name. */
+let _tokenCredentials = fn(auth: Auth, tokens: Tokens, token: Bytes, name: ?Bytes, now: I64): ?Credentials {
+  let username = match (name) { null => { return null; }, value => value };
+  if (auth.keys.get(username) != null) { return null; };
+  let found = match (verify(token, tokens.key, tokens.server, now)) { null => { return null; }, value => value };
+  { username, key: found.0, expires: found.1 }
 };
 
 /* Checks the long-term credentials of a request from IP, in RFC 8489's order. STORED are the
@@ -124,6 +154,7 @@ export let authenticate = fn(auth: Auth, message: Message, ip: Bytes, now: I64, 
   let given: ?Bytes = null;
   let algorithms: ?Attr = null;
   let algorithm: ?Attr = null;
+  let token: ?Bytes = null;
   let signed = false;
 
   for (attr in message.attrs) {
@@ -134,12 +165,19 @@ export let authenticate = fn(auth: Auth, message: Message, ip: Bytes, now: I64, 
       Nonce(value) => given = given ?? value,
       PasswordAlgorithms(_) => algorithms = algorithms ?? attr,
       PasswordAlgorithm(_) => algorithm = algorithm ?? attr,
+      AccessToken(value) => token = token ?? value,
       MessageIntegrity(_) => signed = true,
       MessageIntegritySha256(_) => signed = true,
       _ => null,
     };
   }
 
+  let accepted = auth.tokens;
+
+  if (token != null && accepted == null) {
+    let unknown = encodeAttribute(DecodedAttr.UnknownAttributes(unknownTypes(message, isAccessToken)), message.header.tid);
+    return Verdict.Refused(failure(message, 420, "Unknown Attribute", [unknown], auth.software));
+  };
   if (!signed) { return _refuse(auth, message, ip, now, 401, "Unauthorized"); };
   let offered = given ?? "";
 
@@ -157,7 +195,9 @@ export let authenticate = fn(auth: Auth, message: Message, ip: Bytes, now: I64, 
   };
   if (!validNonce(auth, ip, offered, now)) { return _refuse(auth, message, ip, now, 438, "Stale Nonce"); };
 
-  let proven = stored ?? _credentials(auth, username ?? auth.names.get(hash as Bytes), algorithm == _SHA256, now);
+  let proven = stored ?? (token == null
+    ? _credentials(auth, username ?? auth.names.get(hash as Bytes), algorithm == _SHA256, now)
+    : _tokenCredentials(auth, accepted as Tokens, token as Bytes, username, now));
 
   if (let is Credentials as credentials = proven) {
     match (checkIntegrity(message.raw, credentials.key)) {

@@ -1,6 +1,7 @@
 package turn;
 
 import std.crypto.Random as Random;
+import std.sys.Date as Date;
 import std.net.Ip as Ip;
 import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
@@ -18,7 +19,7 @@ import type { Owner } from turn.Registry;
 import { bind, claim, claimPort, free, reserve, take } from turn.Registry;
 import type { Command, SessionMessage } from turn.Session;
 import type { Identity } from turn.Stun;
-import { ANY_V4, ANY_V6, failure, toAddress, unknownTypes } from turn.Stun;
+import { ANY_V4, ANY_V6, failure, isAccessToken, toAddress, unknownTypes } from turn.Stun;
 import { Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, IntegrityKind, Message } from packet.Stun;
 
 /* What an allocation needs of the config, kept apart so its process holds no more than this:
@@ -160,6 +161,18 @@ let _lifetime = fn(requested: ?I64, terms: Terms): I32 {
   }
 };
 
+/* LIFETIME, cut short to the seconds left before LOGIN's credentials expire, if they do, so that an
+ * allocation made with a token or a TURN REST name does not outlast it. */
+let _bounded = fn(lifetime: I32, ?login: Login): I32 {
+  if (let is Login as given = login) {
+    if (let is I64 as ends = given.credentials.expires) {
+      let left = ends - Date.now().time / 1000;
+      return left < lifetime as I64 ? (left > 0 ? left : 0) as I32 : lifetime;
+    };
+  };
+  lifetime
+};
+
 let _transport = fn(message: Message): ?I32 {
   match (message.first(fn(value: DecodedAttr): Bool { if (let RequestedTransport(_) = value) { true } else { false } })) {
     RequestedTransport(value) => value,
@@ -171,10 +184,10 @@ export let usernameOf = fn(?login: Login): ?Bytes { match (login) { null => null
 
 let _nothing = fn(_: Attr): Bool { false };
 
-/* The 420 naming the attributes of MESSAGE this server does not understand, signed as LOGIN's
- * request was; null when there are none. */
+/* The 420 naming the attributes of MESSAGE this server does not understand, which include an
+ * ACCESS-TOKEN when there is no LOGIN, signed as LOGIN's request was; null when there are none. */
 export let refuseUnknown = fn(message: Message, identity: Identity, ?login: Login): ?Bytes {
-  let unknown = unknownTypes(message, _nothing);
+  let unknown = unknownTypes(message, login == null ? isAccessToken : _nothing);
   if (unknown.len() == 0) { return null; };
   refuse(message, 420, "Unknown Attribute", identity, login, [encodeAttribute(DecodedAttr.UnknownAttributes(unknown), message.header.tid)])
 };
@@ -481,7 +494,7 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
   if (let is Process<Command> as allocation = owner) {
     for (relay in relays) { bind(registry, relay.address, allocation, token); }
   };
-  let lifetime = _lifetime(_requested(message), terms);
+  let lifetime = _bounded(_lifetime(_requested(message), terms), login);
   let attrs = relays.map(fn(relay: Relay): Attr { encodeAttribute(DecodedAttr.XorRelayedAddress(relay.address), tid) });
   for (relay in streams) { attrs.push(encodeAttribute(DecodedAttr.XorRelayedAddress(relay.address), tid)); }
   attrs.push(encodeAttribute(DecodedAttr.XorMappedAddress(toAddress(peer.ip, peer.port) as Address), tid));
@@ -521,7 +534,7 @@ export let refresh = fn(allocation: Allocation, message: Message, ?login: Login)
   let tid = message.header.tid;
   if (requested == 0) { return (succeed(message, [encodeAttribute(DecodedAttr.Lifetime(0), tid)], identity, login), false); };
 
-  let lifetime = _lifetime(requested, allocation.terms);
+  let lifetime = _bounded(_lifetime(requested, allocation.terms), login);
   allocation.lapses = after(lifetime);
   (succeed(message, [encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), tid)], identity, login), true)
 };

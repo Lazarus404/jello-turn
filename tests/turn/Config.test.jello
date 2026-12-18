@@ -18,7 +18,8 @@ let source = certs
   + "users:\n"
   + "  - {name: alice, password: secret}\n"
   + "shared_secret: shared\n"
-  + "access_token_key: token\n"
+  + "access_token_key: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n"
+  + "access_token_uri: https://as.example.org\n"
   + "server_name: test-turn\n"
   + "quota: 10\n"
   + "relay_port_min: 50000\n"
@@ -57,7 +58,9 @@ let testParse = fn(t: Test) {
   T.equal(t, (config.certificates as Certificates).watchMs, 60000);
   T.equal(t, (parse("certificates:\n  cert: c.pem\n  key: k.pem\n  watch_ms: 250\n").certificates as Certificates).watchMs, 250);
   T.equal(t, (config.users[0].name, config.users[0].password), ("alice", "secret"));
-  T.equal(t, (config.sharedSecret, config.accessTokenKey, config.serverName), ("shared", "token", "test-turn"));
+  T.equal(t, (config.sharedSecret, config.accessTokenKey.len(), config.accessTokenUri, config.serverName), ("shared", 32, "https://as.example.org", "test-turn"));
+  _throws(t, "access_token_key: abcd\n", "access_token_key must be 64 hexadecimal digits");
+  _throws(t, "access_token_key: not-hex\n", "access_token_key must be hexadecimal");
   T.equal(t, config.quota, 10);
   T.equal(t, (config.relayPortMin, config.relayPortMax), (50000, 50010));
   T.equal(t, (config.allocationLifetime, config.permissionLifetime, config.channelLifetime), (120, 121, 122));

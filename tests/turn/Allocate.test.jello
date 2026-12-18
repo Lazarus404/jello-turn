@@ -16,6 +16,7 @@ import { start } from turn.Registry;
 import { listen } from turn.Listen;
 import std.concurrent.Process as Process;
 import std.crypto.Random as Random;
+import std.sys.Date as Date;
 import type { Registry } from turn.Registry;
 import type { Identity } from turn.Stun;
 import { client as peer, codeOf, decoded, identity, login, nonceOf, readMessage, relayedOf, start as serve } from turn.Client;
@@ -354,5 +355,24 @@ let testExpiry = fn(t: Test) {
   freed.close();
   open.stop();
   client.close();
+  null
+};
+
+/* An allocation made with credentials that expire is not given longer than they have left, nor
+ * can a Refresh give it longer; credentials that have expired give none. */
+let testExpires = fn(t: Test) {
+  let config = _config("allocation_lifetime: 60\n");
+
+  let until = fn(seconds: I64): Login {
+    { credentials: { username: "kid", key: "key", expires: Date.now().time / 1000 + seconds }, integrity: login.integrity }
+  };
+  let made = _allocate(_request(Method.Allocate, tid, _udp), peer, config, identity, start(0), until(20));
+  T.isTrue(t, _lifetime(_reply(made)) <= 20 && _lifetime(_reply(made)) >= 18);
+  let allocation = _kept(made) as Allocation;
+  let longer = _reply(_refresh(_request(Method.Refresh, other, [DecodedAttr.Lifetime(300)]), identity, until(20), allocation));
+  T.isTrue(t, _lifetime(longer) <= 20 && _lifetime(longer) >= 18);
+  let spent = _reply(_refresh(_request(Method.Refresh, other, [DecodedAttr.Lifetime(300)]), identity, until(-5), allocation));
+  T.equal(t, _lifetime(spent), 0);
+  teardown(allocation);
   null
 };
