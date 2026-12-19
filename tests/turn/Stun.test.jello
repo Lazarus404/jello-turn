@@ -17,8 +17,10 @@ import { listen } from turn.Listen;
 import { parse } from turn.Config;
 import type { Listener } from turn.Config;
 import type { Running } from turn.Listen;
+import { checkDiscovery } from turn.Listen;
 import std.net.Udp as Udp;
 import type { Message } from packet.Stun;
+import type { Datagram } from std.net.Udp;
 import { start as startRegistry } from turn.Registry;
 
 // The bytes of the address TEXT.
@@ -205,7 +207,7 @@ let testPadding = fn(t: Test) {
 // Two UDP listeners on loopback, one the other's, answer a CHANGE-REQUEST for another port from it.
 let testDiscovery = fn(t: Test) {
   let text = "relay_port_min: 50000\nrelay_port_max: 50010\nserver_ip: 127.0.0.1\nother_ip: 127.0.0.1\nother_port: 51611\n"
-    + "listeners:\n  - {transport: udp, host: 127.0.0.1, port: 51610}\n  - {transport: udp, host: 127.0.0.1, port: 51611}\n";
+    + "listeners:\n  - {transport: udp, host: 127.0.0.1, port: 51610}\n  - {transport: udp, host: 127.0.0.1, port: 51611}\n  - {transport: udp, host: 127.0.0.1, port: 51612}\n";
   let config = parse(text);
   let registry = startRegistry(0);
   let servers = config.listeners.map(fn(l: Listener): Running { listen(l, config, identity, null, registry, null) });
@@ -223,6 +225,27 @@ let testDiscovery = fn(t: Test) {
     let changed = ask([_change(false, true)]) as Tuple<Message, I32>;
     T.equal(t, changed.1, 51611);
     T.equal(t, _origin(changed.0.values), Address.V4(51611, _ip("127.0.0.1")));
+    let both = ask([_change(true, true)]) as Tuple<Message, I32>;
+    T.equal(t, both.1, 51611);
+
+    /* Replies from the other endpoint take nothing from the one asked: every plain request still
+     * answers. */
+    for (round in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+      T.equal(t, (ask([_change(false, true)]) as Tuple<Message, I32>).1, 51611);
+      T.equal(t, (ask([]) as Tuple<Message, I32>).1, 51610);
+    }
+
+    // A listener outside the pair has no endpoints to answer from.
+    socket.sendToHost(encodeMessage(header, [_change(false, true)], null) as Bytes, "127.0.0.1", 51612);
+    T.equal(t, decoded((socket.receiveWithin(2048, 1000) as Datagram).data).header.class, Class.Error);
+
+    let elsewhere = Udp.bind("127.0.0.1", 0);
+    let port = elsewhere.port();
+    socket.sendToHost(encodeMessage(header, [Attr.ResponsePort(bits[u16.be(port), u16.be(0)])], null) as Bytes, "127.0.0.1", 51610);
+    let routed = elsewhere.receiveWithin(2048, 1000);
+    elsewhere.close();
+    T.isTrue(t, routed != null);
+    T.equal(t, Udp.portOf((routed as Datagram).address), 51610);
     socket.close();
   } catch (e) {
     servers.forEach(fn(s: Running) { s.stop(); });
@@ -276,5 +299,32 @@ let testClassicLoopback = fn(t: Test) {
       server.stop();
     }
   }
+  null
+};
+
+/* RFC 5780 needs a plain UDP listener at each of its four endpoints, and says which is missing.
+ * The config line of a plain UDP listener at HOST and PORT. */
+let _listener = fn(host: Bytes, port: I32): Bytes { `  - {transport: udp, host: ${host}, port: ${port}}\n` };
+
+let testDiscoveryRefused = fn(t: Test) {
+  let base = "server_ip: 127.0.0.1\nother_ip: 127.0.0.2\nother_port: 51611\nlisteners:\n";
+
+  let refused = fn(text: Bytes): Bytes {
+    try {
+      checkDiscovery(parse(text));
+      ""
+    } catch (e) { e as Bytes }
+  };
+
+  T.equal(t, refused(base + _listener("127.0.0.1", 51610) + _listener("127.0.0.1", 51611) + _listener("127.0.0.2", 51610)),
+    "Config: RFC 5780 needs a plain UDP listener at 127.0.0.2:51611");
+  T.equal(t, refused(base + _listener("0.0.0.0", 51610) + _listener("0.0.0.0", 51611)),
+    "Config: RFC 5780 needs a plain UDP listener at 127.0.0.1:51610");
+  T.equal(t, refused("other_ip: 127.0.0.2\nother_port: 51611\n"),
+    "Config: other_ip needs a server_ip of its family and a plain UDP listener");
+  T.equal(t, refused(base + _listener("127.0.0.1", 51610) + _listener("127.0.0.1", 51611) + _listener("127.0.0.2", 51610) + _listener("127.0.0.2", 51611)), "");
+  T.equal(t, refused(base + _listener("localhost", 51610) + _listener("127.0.0.1", 51611)),
+    "Config: RFC 5780 needs a plain UDP listener at 127.0.0.1:51610");
+  T.equal(t, refused("relay_port_min: 50000\nrelay_port_max: 50010\n"), "");
   null
 };

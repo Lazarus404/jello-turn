@@ -7,7 +7,7 @@ import { writeText } from std.io.File;
 import type { Certificates, Config, Listener } from turn.Config;
 import { loadConfig } from turn.Config;
 import { secured, watch } from turn.Certs;
-import { listen } from turn.Listen;
+import { checkDiscovery, listen } from turn.Listen;
 import type { Identity } from turn.Stun;
 import type { Auth, Tokens } from turn.Auth;
 import { start } from turn.Auth;
@@ -57,9 +57,10 @@ if (System.args.len() != 1) { _exit("usage: turn <config.yaml>"); };
 let config = try {
   let config = loadConfig(List.head(System.args));
 
-  /* The certificates are checked here, so that a bad pair stops the server before any listener
-   * starts. */
+  /* The certificates and the RFC 5780 endpoints are checked here, so that a bad pair or a missing
+   * endpoint stops the server before any listener starts. */
   if (let is Certificates as certs = config.certificates) { secured(certs); };
+  checkDiscovery(config);
   config
 } catch (e) {
   _exit(e is Bytes ? e as Bytes : Std.string(e));

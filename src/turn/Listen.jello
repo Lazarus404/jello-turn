@@ -9,7 +9,7 @@ import type { Arrival, Peer, Server, Service, Session } from quiver.Sockets;
 import { Action } from quiver.Sockets;
 import { serveDtls } from quiver.Dtls;
 import { serveTcp } from quiver.Tcp;
-import { serveUdp } from quiver.Udp;
+import { Outgoing, serveUdp } from quiver.Udp;
 import { whole } from quiver.Framer;
 import type { Address, ChannelData } from packet.Stun;
 import { Class, decodeChannelData, decodeMessage, frameLength, Message, MessageResult, Method } from packet.Stun;
@@ -19,13 +19,12 @@ import type { Auth, Credentials, Login } from turn.Auth;
 import { authenticate, Verdict } from turn.Auth;
 import std.sys.Date as Date;
 import std.net.Ip as Ip;
-import std.net.Udp as Udp;
 import type { Dual, Identity } from turn.Stun;
-import { Answer, binding, ipOf, portOf, classic as classicReply, reply } from turn.Stun;
+import { Answer, binding, toAddress, ipOf, portOf, classic as classicReply, reply } from turn.Stun;
 import type { Terms } from turn.Allocate;
 import { check, Check, refuse, succeed, termsOf, usernameOf } from turn.Allocate;
 import type { Registry } from turn.Registry;
-import { Owner, resolve } from turn.Registry;
+import { Owner, resolve, senderAt, serve } from turn.Registry;
 import { connectionOf, join } from turn.Streams;
 import { sendOf } from turn.Data;
 import { start } from turn.Relay;
@@ -66,15 +65,13 @@ let _decoder = fn(classic: Bool): (Bytes) -> Packet {
   }
 };
 
-/* Sends DATA to TO from FROM, an endpoint of this server, as the one-off socket sharing FROM's
- * port a request that came to another asked for; a failure is a datagram lost. */
-let _via = fn(data: Bytes, source: Address, to: Address) {
-  try {
-    let socket = Udp.bind(Ip.format(ipOf(source)), portOf(source), true);
-
-    try { socket.sendToHost(data, Ip.format(ipOf(to)), portOf(to)); } catch (_) { null };
-    socket.close();
-  } catch (_) { null };
+/* Sends DATA to TO from SOURCE, an endpoint of this server, through the listener that serves it;
+ * a datagram with none to send it, or that cannot be sent, is lost. */
+let _via = fn(registry: Registry, data: Bytes, source: Address, to: Address) {
+  match (senderAt(registry, source)) {
+    Server(process) => process.send(Outgoing.Send(data, Ip.format(ipOf(to)), portOf(to))),
+    Nobody => null,
+  };
 };
 
 // Whether a request is allowed, with the login it was checked with, or refused, with the reply.
@@ -187,7 +184,7 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
               match (reply(stun, replies)) {
                 Reply(data) => { return Action.Reply(data); },
                 Via(data, source, to) => {
-                  _via(data, source, to);
+                  _via(registry, data, source, to);
                   return Action.Continue;
                 },
                 _ => null,
@@ -250,10 +247,12 @@ let _running<C> = fn(server: Server<C>, ?pick: (Secure) -> C): Running {
 let _plainUdp = fn(listener: Listener): Bool { listener.transport == Transport.Udp && !listener.secure };
 
 /* The endpoints RFC 5780's tests tell this server by: the first plain UDP listener's port at the
- * server address of the other address's family, and the other address and port. Only a listener
- * at one of the two ports has them. Null when the config has no other address, or LISTENER is
- * not at one of the ports; a config that has one it cannot use is an error. */
-let _discovery = fn(listener: Listener, config: Config): ?Dual {
+ * server address of the other address's family, and the other address and port. The server has
+ * four endpoints, each of the two addresses at each of the two ports, and each is a plain UDP
+ * listener at that address, which is how a reply comes from the one across a change. Null when the
+ * config has no other address.
+ * @throws Bytes saying what is missing when the config has an other address and not the four. */
+let _dual = fn(config: Config): ?Dual {
   let other = match (config.other) { null => { return null; }, value => value };
   let plain = config.listeners.filter(_plainUdp);
   let otherIp = Ip.parse(other.host);
@@ -261,25 +260,48 @@ let _discovery = fn(listener: Listener, config: Config): ?Dual {
   let ip = match (otherIp) { null => null, value => value.len() == 4 ? config.serverIp : config.serverIp6 };
 
   if (otherIp == null || ip == null || first == null) { throw "Config: other_ip needs a server_ip of its family and a plain UDP listener"; };
+  let dual: Dual = { ip: ip as Bytes, port: (first as Listener).port, otherIp: otherIp as Bytes, otherPort: other.port };
+  let hosts = plain.map(fn(candidate: Listener): Tuple<Bytes, I32> { (Ip.parse(candidate.host) ?? "", candidate.port) });
 
-  if (plain.first(fn(candidate: Listener): Bool { candidate.port == other.port }) == null) {
-    throw "Config: other_port must be the port of a plain UDP listener";
-  };
-  let port = (first as Listener).port;
-  listener.port == port || listener.port == other.port ? { ip: ip as Bytes, port, otherIp: otherIp as Bytes, otherPort: other.port } : null
+  for (address in [dual.ip, dual.otherIp]) {
+    for (port in [dual.port, dual.otherPort]) {
+      if (!hosts.contains((address, port))) { throw `Config: RFC 5780 needs a plain UDP listener at ${Ip.format(address)}:${port}`; };
+    }
+  }
+  dual
+};
+
+// Whether LISTENER is at one of DUAL's four endpoints, and so has them.
+let _ours = fn(listener: Listener, dual: Dual): Bool {
+  let here = Ip.parse(listener.host);
+  (here == dual.ip || here == dual.otherIp) && (listener.port == dual.port || listener.port == dual.otherPort)
+};
+
+/* Refuses a config whose RFC 5780 endpoints are not all listeners, which listening on any of them
+ * would otherwise do, one listener at a time, while the supervisor restarts it.
+ * @throws Bytes saying what is missing. */
+export let checkDiscovery = fn(config: Config) { _dual(config); };
+
+/* SERVER, a plain UDP listener at HOST, as a Running, and as the sender for its endpoint when it
+ * has
+ * DUAL, which is what a reply that must come from it is given to. */
+let _serving = fn(server: Server<Outgoing>, dual: ?Dual, registry: Registry, host: Bytes): Running {
+  if (dual != null) { serve(registry, toAddress(Ip.parse(host), server.listeningPort) as Address, server.process); };
+  _running(server)
 };
 
 // Starts serving LISTENER; a secure one needs SECURE. Without AUTH no request needs credentials.
 export let listen = fn(listener: Listener, config: Config, identity: Identity, auth: ?Auth, registry: Registry, secure: ?Secure): Running {
   let stream = listener.transport == Transport.Tcp;
-  let dual = _plainUdp(listener) ? _discovery(listener, config) : null;
+  let found = _plainUdp(listener) ? _dual(config) : null;
+  let dual = found != null && _ours(listener, found as Dual) ? found : null;
   let service = _service(termsOf(config), identity, auth, registry, stream, config.rfc3489Compat && _plainUdp(listener), dual);
   let (host, port) = (listener.host, listener.port);
 
   match (listener.transport) {
     Udp => listener.secure
       ? _running(serveDtls(host, port, service, (secure as Secure).dtls), fn(value: Secure): DtlsConfig { value.dtls })
-      : _running(serveUdp(host, port, service, 1, 30000, 10000, dual != null)),
+      : _serving(serveUdp(host, port, service), dual, registry, host),
     Tcp => listener.secure
       ? _running(serveTcp(host, port, service, (secure as Secure).tls), fn(value: Secure): TlsConfig { value.tls })
       : _running(serveTcp(host, port, service)),

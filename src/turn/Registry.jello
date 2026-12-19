@@ -8,6 +8,7 @@ import { HashMap } from std.core.HashMap;
 import type { Socket } from std.net.Udp;
 import type { Address } from packet.Stun;
 import type { Command } from turn.Session;
+import type { Outgoing } from quiver.Udp;
 
 enum Request {
   Claim(username: Bytes, token: Bytes, reply: Reply<Bool>);
@@ -20,10 +21,15 @@ enum Request {
   Unlink(id: I32);
   Resolve(id: I32, reply: Reply<Owner>);
   ClaimPort(port: Address, token: Bytes, reply: Reply<Bool>);
+  Serve(endpoint: Address, server: Process<Outgoing>);
+  Sender(endpoint: Address, reply: Reply<Sender>);
 }
 
 // A held port's socket, if any; a reply cannot be null.
 export enum Held { Socket(socket: Socket); Nothing; }
+
+// The UDP server at an endpoint, if any; a reply cannot be null.
+export enum Sender { Server(process: Process<Outgoing>); Nobody; }
 
 // A reserved port: its socket, the family it is in and when the hold ends.
 typedef Reservation = {
@@ -40,7 +46,7 @@ export enum Owner { Allocation(value: Process<Command>); Nobody; }
  * share of both is kept under the token it was started with, which frees it all at once. It also
  * holds the ports EVEN-PORT reserves, each for HOLD milliseconds or until it is taken, whichever is
  * first, the allocation each connection id of a TCP relay belongs to, and the ports TCP relays
- * listen on. */
+ * listen on, and the UDP servers that RFC 5780 answers from, by the endpoint each serves. */
 export typedef Registry = { let process: Process<Request>; };
 
 export let start = fn(quota: I32, hold: I32 = 30000): Registry {
@@ -53,6 +59,7 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
       let reserved = new HashMap<Bytes, Reservation>();
       let links = new HashMap<I32, Tuple<Process<Command>, Bytes>>();
       let listening = new HashMap<Address, Bytes>();
+      let endpoints = new HashMap<Address, Process<Outgoing>>();
 
       while (true) {
         // Closes the holds that have ended, and finds how long until the next does.
@@ -116,6 +123,10 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
             let free = listening.get(port) == null;
             if (free) { listening.set(port, token); };
             reply.send(free);
+          },
+          Serve(endpoint, server) => endpoints.set(endpoint, server),
+          Sender(endpoint, reply) => {
+            reply.send(match (endpoints.get(endpoint)) { null => Sender.Nobody, server => Sender.Server(server) });
           },
           Unlink(id) => links.remove(id),
           Resolve(id, reply) => {
@@ -185,6 +196,16 @@ export let link = fn(registry: Registry, allocation: Process<Command>, token: By
  * from the port, and it is this that keeps each one to a single allocation. */
 export let claimPort = fn(registry: Registry, port: Address, token: Bytes): Bool {
   Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.ClaimPort(port, token, reply) })
+};
+
+// Names SERVER, a UDP server, as the one that sends from ENDPOINT, an address and port it serves.
+export let serve = fn(registry: Registry, endpoint: Address, server: Process<Outgoing>) {
+  registry.process.send(Request.Serve(endpoint, server));
+};
+
+// The server that sends from ENDPOINT.
+export let senderAt = fn(registry: Registry, endpoint: Address): Sender {
+  Process.call(registry.process, fn(reply: Reply<Sender>): Request { Request.Sender(endpoint, reply) })
 };
 
 // Forgets connection id ID, which may have gone already.
