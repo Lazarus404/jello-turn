@@ -19,7 +19,7 @@ import type { Owner } from turn.Registry;
 import { bind, claim, claimPort, free, reserve, take } from turn.Registry;
 import type { Command, SessionMessage } from turn.Session;
 import type { Identity } from turn.Stun;
-import { ANY_V4, ANY_V6, failure, isAccessToken, toAddress, unknownTypes } from turn.Stun;
+import { ANY_V4, ANY_V6, failure, isAccessToken, nothing, toAddress, unknownTypes } from turn.Stun;
 import { Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, IntegrityKind, Message } from packet.Stun;
 
 /* What an allocation needs of the config, kept apart so its process holds no more than this:
@@ -182,12 +182,10 @@ let _transport = fn(message: Message): ?I32 {
 
 export let usernameOf = fn(?login: Login): ?Bytes { match (login) { null => null, value => value.credentials.username } };
 
-let _nothing = fn(_: Attr): Bool { false };
-
 /* The 420 naming the attributes of MESSAGE this server does not understand, which include an
  * ACCESS-TOKEN when there is no LOGIN, signed as LOGIN's request was; null when there are none. */
 export let refuseUnknown = fn(message: Message, identity: Identity, ?login: Login): ?Bytes {
-  let unknown = unknownTypes(message, login == null ? isAccessToken : _nothing);
+  let unknown = unknownTypes(message, login == null ? isAccessToken : nothing);
   if (unknown.len() == 0) { return null; };
   refuse(message, 420, "Unknown Attribute", identity, login, [encodeAttribute(DecodedAttr.UnknownAttributes(unknown), message.header.tid)])
 };

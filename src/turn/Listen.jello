@@ -11,15 +11,17 @@ import { serveDtls } from quiver.Dtls;
 import { serveTcp } from quiver.Tcp;
 import { serveUdp } from quiver.Udp;
 import { whole } from quiver.Framer;
-import type { ChannelData } from packet.Stun;
+import type { Address, ChannelData } from packet.Stun;
 import { Class, decodeChannelData, decodeMessage, frameLength, Message, MessageResult, Method } from packet.Stun;
 import type { Config, Listener } from turn.Config;
 import { Transport } from turn.Config;
 import type { Auth, Credentials, Login } from turn.Auth;
 import { authenticate, Verdict } from turn.Auth;
 import std.sys.Date as Date;
-import type { Identity } from turn.Stun;
-import { binding, reply } from turn.Stun;
+import std.net.Ip as Ip;
+import std.net.Udp as Udp;
+import type { Dual, Identity } from turn.Stun;
+import { Answer, binding, ipOf, portOf, classic as classicReply, reply } from turn.Stun;
 import type { Terms } from turn.Allocate;
 import { check, Check, refuse, succeed, termsOf, usernameOf } from turn.Allocate;
 import type { Registry } from turn.Registry;
@@ -48,10 +50,31 @@ export typedef Running = {
 
 /* What a TURN listener is sent: STUN or ChannelData. A stream frames both with frameLength, and
  * a datagram holds one whole, its ChannelData unpadded. */
-enum Packet { Stun(value: MessageResult); Channel(value: ChannelData); }
+enum Packet { Stun(value: MessageResult); Channel(value: ChannelData); Classic(raw: Bytes); }
 
-let _decode = fn(raw: Bytes): Packet {
-  match (decodeChannelData(raw)) { null => Packet.Stun(decodeMessage(raw)), data => Packet.Channel(data) }
+/* RAW as a Packet. A packet with no magic cookie is an RFC 3489 one when CLASSIC, which only a
+ * plain UDP listener of a server that is asked to says. */
+let _decoder = fn(classic: Bool): (Bytes) -> Packet {
+  fn(raw: Bytes): Packet {
+    match (decodeChannelData(raw)) {
+      null => match (decodeMessage(raw)) {
+        Malformed => classic ? Packet.Classic(raw) : Packet.Stun(MessageResult.Malformed),
+        found => Packet.Stun(found),
+      },
+      data => Packet.Channel(data),
+    }
+  }
+};
+
+/* Sends DATA to TO from FROM, an endpoint of this server, as the one-off socket sharing FROM's
+ * port a request that came to another asked for; a failure is a datagram lost. */
+let _via = fn(data: Bytes, source: Address, to: Address) {
+  try {
+    let socket = Udp.bind(Ip.format(ipOf(source)), portOf(source), true);
+
+    try { socket.sendToHost(data, Ip.format(ipOf(to)), portOf(to)); } catch (_) { null };
+    socket.close();
+  } catch (_) { null };
 };
 
 // Whether a request is allowed, with the login it was checked with, or refused, with the reply.
@@ -76,11 +99,11 @@ let _checked = fn(auth: ?Auth, message: Message, ip: Bytes, ?stored: Credentials
  * checked with its credentials, against AUTH when there is one, and as far as it can be on its
  * own, before its allocation is started; later requests are checked against the credentials it
  * was made with. STREAM is whether clients are reached over a stream. */
-let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Registry, stream: Bool): Service<Packet, SessionMessage> {
+let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Registry, stream: Bool, classic: Bool, ?dual: Dual): Service<Packet, SessionMessage> {
   {
-    frame: stream ? frameLength : whole, decode: _decode,
+    frame: stream ? frameLength : whole, decode: _decoder(classic),
     open: fn(peer: Peer, session: Process<SessionMessage>): Session<Packet, SessionMessage> {
-      let replies = binding(peer, identity);
+      let replies = binding(peer, identity, dual);
       let allocation: ?Process<Command> = null;
       let owner: ?Login = null;
       // What the client's latest datagram arrived with.
@@ -156,8 +179,19 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
               if (let is Process<Command> as current = allocation) { current.send(Command.Relay(Target.Channel(data.channel), data.data, ttl, tos)); };
               return Action.Continue;
             },
+            Classic(raw) => {
+              if (let is Bytes as data = classicReply(raw, replies)) { return Action.Reply(data); };
+              return Action.Continue;
+            },
             Stun(stun) => {
-              if (let is Bytes as data = reply(stun, replies)) { return Action.Reply(data); };
+              match (reply(stun, replies)) {
+                Reply(data) => { return Action.Reply(data); },
+                Via(data, source, to) => {
+                  _via(data, source, to);
+                  return Action.Continue;
+                },
+                _ => null,
+              };
               match (stun) { Message(value) => value, Malformed => { return Action.Continue; } }
             },
           };
@@ -212,16 +246,40 @@ let _running<C> = fn(server: Server<C>, ?pick: (Secure) -> C): Running {
   }
 };
 
+// Whether LISTENER is a plain UDP one, the kind RFC 5780's crossings are answered from.
+let _plainUdp = fn(listener: Listener): Bool { listener.transport == Transport.Udp && !listener.secure };
+
+/* The endpoints RFC 5780's tests tell this server by: the first plain UDP listener's port at the
+ * server address of the other address's family, and the other address and port. Only a listener
+ * at one of the two ports has them. Null when the config has no other address, or LISTENER is
+ * not at one of the ports; a config that has one it cannot use is an error. */
+let _discovery = fn(listener: Listener, config: Config): ?Dual {
+  let other = match (config.other) { null => { return null; }, value => value };
+  let plain = config.listeners.filter(_plainUdp);
+  let otherIp = Ip.parse(other.host);
+  let first = plain.first(fn(candidate: Listener): Bool { candidate.port != 0 });
+  let ip = match (otherIp) { null => null, value => value.len() == 4 ? config.serverIp : config.serverIp6 };
+
+  if (otherIp == null || ip == null || first == null) { throw "Config: other_ip needs a server_ip of its family and a plain UDP listener"; };
+
+  if (plain.first(fn(candidate: Listener): Bool { candidate.port == other.port }) == null) {
+    throw "Config: other_port must be the port of a plain UDP listener";
+  };
+  let port = (first as Listener).port;
+  listener.port == port || listener.port == other.port ? { ip: ip as Bytes, port, otherIp: otherIp as Bytes, otherPort: other.port } : null
+};
+
 // Starts serving LISTENER; a secure one needs SECURE. Without AUTH no request needs credentials.
 export let listen = fn(listener: Listener, config: Config, identity: Identity, auth: ?Auth, registry: Registry, secure: ?Secure): Running {
   let stream = listener.transport == Transport.Tcp;
-  let service = _service(termsOf(config), identity, auth, registry, stream);
+  let dual = _plainUdp(listener) ? _discovery(listener, config) : null;
+  let service = _service(termsOf(config), identity, auth, registry, stream, config.rfc3489Compat && _plainUdp(listener), dual);
   let (host, port) = (listener.host, listener.port);
 
   match (listener.transport) {
     Udp => listener.secure
       ? _running(serveDtls(host, port, service, (secure as Secure).dtls), fn(value: Secure): DtlsConfig { value.dtls })
-      : _running(serveUdp(host, port, service)),
+      : _running(serveUdp(host, port, service, 1, 30000, 10000, dual != null)),
     Tcp => listener.secure
       ? _running(serveTcp(host, port, service, (secure as Secure).tls), fn(value: Secure): TlsConfig { value.tls })
       : _running(serveTcp(host, port, service)),

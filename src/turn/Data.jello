@@ -11,7 +11,7 @@ import { after, asksDontFragment, isTcp, isV6, refuse, refuseUnknown, relayAddre
 import { find, Owner } from turn.Registry;
 import { Command, Target } from turn.Session;
 import type { Identity } from turn.Stun;
-import { ANY_V4, ANY_V6 } from turn.Stun;
+import { ANY_V4, ANY_V6, ipOf, portOf } from turn.Stun;
 
 // The XOR-PEER-ADDRESS values MESSAGE carries, in order.
 export let peersOf = fn(message: Message): Array<Address> {
@@ -27,12 +27,6 @@ let _channel = fn(message: Message): ?I32 {
     _ => null,
   }
 };
-
-// The IP of ADDRESS, which permissions are keyed by.
-export let ipOf = fn(address: Address): Bytes { match (address) { V4(_, ip) => ip, V6(_, ip) => ip } };
-
-// The port of ADDRESS.
-export let portOf = fn(address: Address): I32 { match (address) { V4(port, _) => port, V6(port, _) => port } };
 
 /* Lets PEER's IP, whatever its port, exchange data with ALLOCATION for a permission's lifetime,
  * dropping the permissions that have lapsed. */

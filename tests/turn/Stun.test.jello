@@ -5,13 +5,21 @@ import std.testing as T;
 import std.net.Ip as Ip;
 import type { Peer } from quiver.Sockets;
 import {
-  Address, Attr, Class, DecodedAttr, decodeMessage, encodeAttribute, encodeMessage, Header, IntegrityKind,
+  Address, Attr, Class, DecodedAttr, decodeClassic, decodeMessage, encodeAttribute, encodeAttrs, encodeHeader, encodeMessage, Header, IntegrityKind,
   MessageResult, Method, VerifyResult,
 } from packet.Stun;
 import { Transport } from turn.Config;
 import { decoded, exchange, identity, start } from turn.Client;
 import type { Identity } from turn.Stun;
-import { binding, reply } from turn.Stun;
+import type { Dual } from turn.Stun;
+import { Answer, binding, classic, reply } from turn.Stun;
+import { listen } from turn.Listen;
+import { parse } from turn.Config;
+import type { Listener } from turn.Config;
+import type { Running } from turn.Listen;
+import std.net.Udp as Udp;
+import type { Message } from packet.Stun;
+import { start as startRegistry } from turn.Registry;
 
 // The bytes of the address TEXT.
 let _ip = fn(text: Bytes): Bytes { Ip.parse(text) as Bytes };
@@ -26,7 +34,7 @@ let request = encodeMessage(header, [], null) as Bytes;
 
 // The reply to RAW from a server with IDENTITY, which PEER reached.
 let _ask = fn(raw: Bytes, ?at: Peer, ?server: Identity): ?Bytes {
-  reply(decodeMessage(raw), binding(at ?? peer, server ?? identity))
+  match (reply(decodeMessage(raw), binding(at ?? peer, server ?? identity))) { Reply(data) => data, _ => null }
 };
 
 let _request = fn(changed: Header, attrs: Array<Attr>): ?Bytes { _ask(encodeMessage(changed, attrs, null) as Bytes) };
@@ -103,7 +111,7 @@ let testDrops = fn(t: Test) {
   T.isNull(t, _request({ ...header, class: Class.Success }, []));
   T.isNull(t, _request({ ...header, method: Method.Allocate }, []));
   T.isNull(t, _request({ ...header, method: Method.Other(0x050) }, []));
-  T.isNull(t, reply(MessageResult.Malformed, binding(peer, identity)));
+  T.isNull(t, _ask("\x00"));
   null
 };
 
@@ -128,6 +136,145 @@ let testLoopback = fn(t: Test) {
       throw e;
     };
     server.stop();
+  }
+  null
+};
+
+// A server with two addresses, 192.0.2.2 and 192.0.2.3, and two ports, 3478 and 3479.
+let dual: Dual = { ip: _ip("192.0.2.2"), port: 3478, otherIp: _ip("192.0.2.3"), otherPort: 3479 };
+
+// The answer to the request with ATTRS, which reached the server at HOST on PORT.
+let _answer = fn(attrs: Array<Attr>, host: Bytes = "192.0.2.2", port: I32 = 3478): Answer {
+  let at: Peer = { ip: _ip("192.0.2.1"), port: 32853, localIp: _ip(host), localPort: port };
+  reply(decodeMessage(encodeMessage(header, attrs, null) as Bytes), binding(at, identity, dual)) as Answer
+};
+
+let _data = fn(answer: Answer): Bytes { match (answer) { Reply(data) => data, Via(data, _, _) => data } };
+
+let _other = fn(values: Array<DecodedAttr>): ?Address {
+  match (values.first(fn(value: DecodedAttr): Bool { if (let OtherAddress(_) = value) { true } else { false } })) {
+    OtherAddress(address) => address,
+    _ => null,
+  }
+};
+
+let _change = fn(ip: Bool, port: Bool): Attr { encodeAttribute(DecodedAttr.ChangeRequest(ip, port), header.tid) };
+
+let testOtherAddress = fn(t: Test) {
+  let first = decoded(_data(_answer([])));
+  T.equal(t, _other(first.values), Address.V4(3479, _ip("192.0.2.3")));
+  let second = decoded(_data(_answer([], "192.0.2.3", 3479)));
+  T.equal(t, _other(second.values), Address.V4(3478, _ip("192.0.2.2")));
+  T.isNull(t, _other(decoded(_ask(request)).values));
+  null
+};
+
+let testChangeRequest = fn(t: Test) {
+  let _from = fn(answer: Answer): ?Tuple<Address, Address> { match (answer) { Via(_, source, to) => (source, to), Reply(_) => null } };
+  let mapped = Address.V4(32853, _ip("192.0.2.1"));
+
+  T.isNull(t, _from(_answer([_change(false, false)])));
+  T.equal(t, _from(_answer([_change(true, false)])), (Address.V4(3478, _ip("192.0.2.3")), mapped));
+  T.equal(t, _from(_answer([_change(false, true)])), (Address.V4(3479, _ip("192.0.2.2")), mapped));
+  T.equal(t, _from(_answer([_change(true, true)])), (Address.V4(3479, _ip("192.0.2.3")), mapped));
+  T.equal(t, _from(_answer([_change(true, true)], "192.0.2.3", 3479)), (Address.V4(3478, _ip("192.0.2.2")), mapped));
+  let moved = decoded(_data(_answer([_change(true, true)])));
+  T.equal(t, _origin(moved.values), Address.V4(3479, _ip("192.0.2.3")));
+  T.equal(t, _mapped(moved.values), mapped);
+  null
+};
+
+let testResponsePort = fn(t: Test) {
+  let answer = _answer([Attr.ResponsePort("\x0d\x96\x00\x00")]);
+  T.equal(t, match (answer) { Via(_, source, to) => (source, to), Reply(_) => null }, (Address.V4(3478, _ip("192.0.2.2")), Address.V4(3478, _ip("192.0.2.1"))));
+  T.equal(t, decoded(_data(_answer([Attr.ResponsePort("\x0d")]))).header.class, Class.Error);
+  null
+};
+
+let testPadding = fn(t: Test) {
+  T.equal(t, decoded(_data(_answer([Attr.Padding("\x00\x00\x00\x00")]))).header.class, Class.Success);
+
+  for (known in [true, false]) {
+    let attrs = [Attr.ResponsePort("\x0d\x96\x00\x00"), Attr.Padding("\x00\x00\x00\x00")];
+    let response = known ? decoded(_data(_answer(attrs))) : decoded(_request(header, attrs));
+    T.isTrue(t, response.values.contains(DecodedAttr.ErrorCode(400, "Bad Request")));
+  }
+  null
+};
+
+// Two UDP listeners on loopback, one the other's, answer a CHANGE-REQUEST for another port from it.
+let testDiscovery = fn(t: Test) {
+  let text = "relay_port_min: 50000\nrelay_port_max: 50010\nserver_ip: 127.0.0.1\nother_ip: 127.0.0.1\nother_port: 51611\n"
+    + "listeners:\n  - {transport: udp, host: 127.0.0.1, port: 51610}\n  - {transport: udp, host: 127.0.0.1, port: 51611}\n";
+  let config = parse(text);
+  let registry = startRegistry(0);
+  let servers = config.listeners.map(fn(l: Listener): Running { listen(l, config, identity, null, registry, null) });
+
+  try {
+    let socket = Udp.bind("127.0.0.1", 0);
+
+    let ask = fn(attrs: Array<Attr>): ?Tuple<Message, I32> {
+      socket.sendToHost(encodeMessage(header, attrs, null) as Bytes, "127.0.0.1", 51610);
+      match (socket.receiveWithin(2048, 1000)) { null => null, packet => (decoded(packet.data), Udp.portOf(packet.address)) }
+    };
+    let plain = ask([]) as Tuple<Message, I32>;
+    T.equal(t, plain.1, 51610);
+    T.equal(t, _other(plain.0.values), Address.V4(51611, _ip("127.0.0.1")));
+    let changed = ask([_change(false, true)]) as Tuple<Message, I32>;
+    T.equal(t, changed.1, 51611);
+    T.equal(t, _origin(changed.0.values), Address.V4(51611, _ip("127.0.0.1")));
+    socket.close();
+  } catch (e) {
+    servers.forEach(fn(s: Running) { s.stop(); });
+    throw e;
+  };
+  servers.forEach(fn(s: Running) { s.stop(); });
+  null
+};
+
+let _classic = fn(attrs: Array<Attr>): Bytes {
+  encodeHeader({ ...header, classicCookie: 0x0badf00d }, encodeAttrs(attrs)) as Bytes
+};
+
+let _header = fn(raw: Bytes): Header { match (decodeClassic(raw)) { Header(value) => value, Malformed => { throw "malformed"; } } };
+
+let testClassic = fn(t: Test) {
+  let replies = binding(peer, identity);
+  let answer = classic(_classic([]), replies) as Bytes;
+  let parsed = _header(answer);
+  T.equal(t, (parsed.class, parsed.tid, parsed.classicCookie), (Class.Success, header.tid, 0x0badf00d));
+  T.equal(t, parsed.rest, encodeAttrs([encodeAttribute(DecodedAttr.MappedAddress(Address.V4(32853, _ip("192.0.2.1"))), "")]));
+
+  for (asked in [Attr.ChangeRequest("\x00\x00\x00\x04"), Attr.ResponseAddress("\x00\x01\x00\x0d\x96\xc0\x00\x02\x01")]) {
+    let refused = _header(classic(_classic([asked]), replies) as Bytes);
+    T.equal(t, (refused.class, refused.classicCookie), (Class.Error, 0x0badf00d));
+  }
+  T.isNull(t, classic(request, replies));
+  T.isNull(t, classic(_classic([]) + "\x00", replies));
+  T.isNull(t, classic(encodeHeader({ ...header, class: Class.Indication, classicCookie: 1 }, "") as Bytes, replies));
+  null
+};
+
+// RFC 3489's Binding is answered by a plain UDP listener that is asked to, and no other.
+let testClassicLoopback = fn(t: Test) {
+  let wire = _classic([]);
+
+  for (compat in [true, false]) {
+    for (setup in [(Transport.Udp, true), (Transport.Tcp, false)]) {
+      let (transport, expect) = setup;
+      let config = parse(`rfc3489_compat: ${compat}\nrelay_port_min: 50000\nrelay_port_max: 50010\n`);
+      let server = listen({ transport, secure: false, host: "127.0.0.1", port: 0 }, config, identity, null, startRegistry(0), null);
+
+      try {
+        let got = exchange(transport, "127.0.0.1", server.port, wire, 300).0;
+        T.equal(t, got != null, compat && expect);
+        if (got != null) { T.equal(t, _header(got as Bytes).class, Class.Success); };
+      } catch (e) {
+        server.stop();
+        throw e;
+      };
+      server.stop();
+    }
   }
   null
 };
