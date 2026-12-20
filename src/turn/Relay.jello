@@ -51,19 +51,20 @@ export let reportUnreachable = fn(allocation: Allocation, index: I32, tell: (Nul
   false
 };
 
-/* Takes one datagram from a peer that the relay at INDEX of ALLOCATION holds, giving TELL what is
- * for the client; whether it held one.
+// The most datagrams taken from a relay at once.
+let _BATCH = 64;
+
+/* Takes up to a batch of datagrams from peers that the relay at INDEX of ALLOCATION holds, giving
+ * TELL what is for the client of each; whether it may hold more, as when it held a whole batch.
  * @throws Bytes when the relay fails. */
 export let receive = fn(allocation: Allocation, index: I32, tell: (Null<Bytes>) -> Void): Bool {
-  match (allocation.relays[index].socket.receiveWithin(65536, 0)) {
-    null => false,
-    received => {
-      if (let is Address as peer = toAddress(Udp.ipOf(received.address), Udp.portOf(received.address))) {
-        tell(toClient(allocation, peer, received.data));
-      };
-      true
-    },
+  let taken = allocation.relays[index].socket.receiveMany(65536, _BATCH);
+  for (received in taken) {
+    if (let is Address as peer = toAddress(Udp.ipOf(received.address), Udp.portOf(received.address))) {
+      tell(toClient(allocation, peer, received.data));
+    };
   }
+  taken.len() == _BATCH
 };
 
 /* How a reply reaches PEER's client: straight from the listening socket when the listener allows

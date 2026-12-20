@@ -18,7 +18,7 @@ import type { Auth, Login } from turn.Auth;
 import type { RateLimit } from turn.Config;
 import type { Allocation, Terms } from turn.Allocate;
 import { check, open, refuse, teardown } from turn.Allocate;
-import { relay, sendOf, toClient } from turn.Data;
+import { isSendIndication, relay, sendIndication, sendOf, toClient } from turn.Data;
 import type { Shared } from turn.Front;
 import { allows, checked, decoder, served, share, via } from turn.Front;
 import type { Registry } from turn.Registry;
@@ -168,10 +168,20 @@ let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<S
   let datagram = fn(received: Datagram) {
     let address = received.address;
     let known = clients.get(address);
+    // Relays DATA to TARGET for a client with an allocation; a datagram from any other is dropped.
+    let toPeer = fn(target: Target, data: Bytes) {
+      if (let is _Client as client = known) { relay(client.allocation, target, data, received.ttl, received.tos); };
+    };
 
+    // A Send indication from a stranger is dropped unread, as decoding it would only drop it later.
+    if (known == null && isSendIndication(received.data)) { return; };
+    if (let is Tuple<Target, Bytes> as send = sendIndication(received.data)) {
+      toPeer(send.0, send.1);
+      return;
+    };
     let message = match (decode(received.data)) {
       Channel(data) => {
-        if (let is _Client as client = known) { relay(client.allocation, Target.Channel(data.channel), data.data, received.ttl, received.tos); };
+        toPeer(Target.Channel(data.channel), data.data);
         return;
       },
       Classic(raw) => {
@@ -183,9 +193,7 @@ let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<S
     let (class, method) = (message.header.class, message.header.method);
 
     if (class == Class.Indication && method == Method.Send) {
-      if (let is _Client as client = known) {
-        if (let is Tuple<Target, Bytes> as send = sendOf(message)) { relay(client.allocation, send.0, send.1, received.ttl, received.tos); };
-      };
+      if (let is Tuple<Target, Bytes> as send = sendOf(message)) { toPeer(send.0, send.1); };
       return;
     };
     if (class != Class.Request) { return; };
@@ -205,42 +213,29 @@ let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<S
     };
   };
 
-  // Takes one datagram from the listener; whether it held one.
+  // Takes up to a batch from the listener; whether it may hold more.
   let fromClients = fn(): Bool {
-    match (try { socket.receiveWithin(65536, 0) } catch (_) { null }) {
-      null => false,
-      received => {
-        try { datagram(received); } catch (_) { null };
-        true
-      },
-    }
+    let taken = try { socket.receiveMany(65536, _BATCH) } catch (_) { Array.new<Datagram>(0) };
+    for (received in taken) { try { datagram(received); } catch (_) { null }; }
+    taken.len() == _BATCH
   };
 
   /* Takes up to a batch from the socket KEY stands for, noting it to come back to when it may hold
    * more. A client's relay that fails ends its allocation. */
   let drain = fn(key: I32) {
-    let take: () -> Bool = if (key == 0) { fromClients } else {
+    let more = if (key == 0) { fromClients() } else {
       match (keys.get(key)) {
-        null => { return; },
+        null => false,
         at => {
           let client = at.0;
           let tell = fn(data: ?Bytes) { send(client.address, data); };
-          fn(): Bool {
-            try { reportUnreachable(client.allocation, at.1, tell) || receive(client.allocation, at.1, tell) } catch (_) {
-              end(client);
-              false
-            }
+          try { reportUnreachable(client.allocation, at.1, tell) || receive(client.allocation, at.1, tell) } catch (_) {
+            end(client);
+            false
           }
         },
       }
     };
-    let taken = 0;
-    let more = true;
-
-    while (more && taken < _BATCH) {
-      taken++;
-      more = take();
-    }
     if (more) { again.push(key); };
   };
 

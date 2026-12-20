@@ -1,8 +1,8 @@
 package turn;
 
 import std.crypto.Random as Random;
-import type { Address, DecodedAttr, Message } from packet.Stun;
-import { Attr, Class, encodeAttribute, encodeChannelData, encodeMessage, isChannel, Method } from packet.Stun;
+import type { DecodedAttr, Message } from packet.Stun;
+import { Address, Attr, Class, encodeAttribute, encodeChannelData, encodeMessage, isChannel, Method } from packet.Stun;
 import std.concurrent.Process as Process;
 import type { Login } from turn.Auth;
 import type { Allocation, Terms } from turn.Allocate;
@@ -150,6 +150,91 @@ export let sendOf = fn(message: Message): ?Tuple<Target, Bytes> {
   }
 };
 
+// The big-endian u16 at AT in RAW, as Bytes.readU16Be reads it but without its loop.
+let _u16 = fn(raw: Bytes, at: I32): I32 { (raw.get(at) << 8) | raw.get(at + 1) };
+
+// The STUN magic cookie, and what a FINGERPRINT's CRC-32 is XORed with.
+let _COOKIE = "\x21\x12\xa4\x42";
+let _FINGERPRINT_XOR = 0x5354554e;
+
+/* The XOR-PEER-ADDRESS whose LENGTH value bytes start at AT in RAW, a STUN message, or null when
+ * they are not a whole IPv4 or IPv6 one. Its address is masked with the bytes from 4 on: the magic
+ * cookie for IPv4, and the transaction ID after it for IPv6. */
+let _xorPeer = fn(raw: Bytes, at: I32, length: I32): ?Address {
+  if (length != 8 && length != 20) { return null; };
+  let family = raw.get(at + 1);
+  if (raw.get(at) != 0 || family != (length == 8 ? 1 : 2)) { return null; };
+  let port = _u16(raw, at + 2) ^ 0x2112;
+  let ip = Bytes.xor(Bytes.slice(raw, at + 4, length - 4), Bytes.slice(raw, 4, length - 4));
+  family == 1 ? Address.V4(port, ip) : Address.V6(port, ip)
+};
+
+/* Whether RAW starts as a Send indication: its message type, a length that ends it and the
+ * magic cookie. */
+export let isSendIndication = fn(raw: Bytes): Bool {
+  let size = raw.len();
+  size >= 20 && size % 4 == 0 && _u16(raw, 0) == 0x0016 && _u16(raw, 2) == size - 20 && _u16(raw, 4) == 0x2112
+    && _u16(raw, 6) == 0xa442
+};
+
+/* What sendOf makes of RAW when it is a Send indication of the usual shape, read in one pass
+ * rather than decoded in full: an XOR-PEER-ADDRESS, DATA and perhaps DONT-FRAGMENT, each once,
+ * in any order, and a FINGERPRINT that ends it and is right, or none. Null for any other
+ * datagram, which is left to decodeMessage and sendOf. */
+export let sendIndication = fn(raw: Bytes): ?Tuple<Target, Bytes> {
+  if (!isSendIndication(raw)) { return null; };
+  let size = raw.len();
+  let peer: ?Address = null;
+  let data: ?Bytes = null;
+  let dontFragment = false;
+  let at = 20;
+
+  while (at < size) {
+    let (id, length) = (_u16(raw, at), _u16(raw, at + 2));
+    let next = at + 4 + ((length + 3) & -4);
+    if (next > size) { return null; };
+
+    // XOR-PEER-ADDRESS, DATA, DONT-FRAGMENT and FINGERPRINT.
+    if (id == 0x0012 && peer == null) {
+      peer = _xorPeer(raw, at + 4, length);
+      if (peer == null) { return null; };
+    } else if (id == 0x0013 && data == null) {
+      data = Bytes.slice(raw, at + 4, length);
+    } else if (id == 0x001a && length == 0 && !dontFragment) {
+      dontFragment = true;
+    } else if (id == 0x8028 && length == 4 && next == size) {
+      let crc = Bytes.crc32Range(raw, 0, at) ^ _FINGERPRINT_XOR;
+      if (_u16(raw, at + 4) != ((crc >> 16) & 0xffff) || _u16(raw, at + 6) != (crc & 0xffff)) { return null; };
+    } else {
+      return null;
+    };
+    at = next;
+  }
+  if (peer == null || data == null) { return null; };
+  (Target.Peer(peer as Address, dontFragment), data as Bytes)
+};
+
+// The zero bytes that pad a value whose length leaves each remainder by 4 to a four-byte boundary.
+let _PADDING = ["", "\x00\x00\x00", "\x00\x00", "\x00"];
+
+/* The Data indication with transaction ID TID that carries DATA from PEER, byte for byte as
+ * encodeMessage builds it, FINGERPRINT and all, without building each attribute apart. */
+export let dataIndication = fn(peer: Address, data: Bytes, tid: Bytes): Bytes {
+  let (family, port, ip) = match (peer) {
+    V4(port, ip) => (1, port, Bytes.xor(ip, _COOKIE)),
+    V6(port, ip) => (2, port, Bytes.xor(ip, _COOKIE + tid)),
+  };
+  let pad = _PADDING[data.len() & 3];
+  // XOR-PEER-ADDRESS, DATA and FINGERPRINT, each with its 4-byte type and length.
+  let length = (8 + ip.len()) + (4 + data.len() + pad.len()) + 8;
+  let head = bits[u16.be(0x0017), u16.be(length), bytes(4)(_COOKIE), bytes(12)(tid),
+    u16.be(0x0012), u16.be(4 + ip.len()), u8(0), u8(family), u16.be(port ^ 0x2112), rest(ip)];
+  let dataHead = bits[u16.be(0x0013), u16.be(data.len())];
+  let crc = Bytes.crc32(pad, Bytes.crc32(data, Bytes.crc32(dataHead, Bytes.crc32(head)))) ^ _FINGERPRINT_XOR;
+  // One join copies each part once, where a builder with sized segments would copy at each.
+  Bytes.join([head, dataHead, data, pad, bits[u16.be(0x8028), u16.be(4), u32.be(crc)]], "")
+};
+
 /* Has ALLOCATION's relays set the don't-fragment bit on what they send when ON, which it always
  * is for an allocation that asked for it, and not when not, if they are not already so. */
 let _mark = fn(allocation: Allocation, on: Bool) {
@@ -213,11 +298,7 @@ export let toClient = fn(allocation: Allocation, peer: Address, data: Bytes): ?B
   if (!permitted(allocation, peer)) { return null; };
 
   match (peerChannel(allocation, peer)) {
-    null => {
-      let tid = Random.bytes(12);
-      encodeMessage({ method: Method.Data, class: Class.Indication, length: 0, tid, rest: "", classicCookie: null },
-        [encodeAttribute(DecodedAttr.XorPeerAddress(peer), tid), Attr.Data(data)], null) as Bytes
-    },
+    null => dataIndication(peer, data, Random.bytes(12)),
     number => encodeChannelData(number, data, allocation.stream),
   }
 };

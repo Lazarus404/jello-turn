@@ -10,7 +10,7 @@ import type { Config } from turn.Config;
 import { parse, Transport } from turn.Config;
 import type { Allocation } from turn.Allocate;
 import { open, teardown, termsOf } from turn.Allocate;
-import { channelPeer, forbidden, peerChannel, permitted, relay, request, sendOf, toClient } from turn.Data;
+import { channelPeer, dataIndication, forbidden, peerChannel, permitted, relay, request, sendIndication, sendOf, toClient } from turn.Data;
 import { listen } from turn.Listen;
 import type { Registry } from turn.Registry;
 import { bind, claim, find, free, Owner, start } from turn.Registry;
@@ -191,21 +191,95 @@ let _indicated = fn(t: Test, raw: ?Bytes, peer: Address, data: Bytes) {
   T.equal(t, _data(message), data);
 };
 
+let _sixIp = Bytes.fromHex("20010db8000000000000000000000001");
+let _six = Address.V6(5000, _sixIp);
+
 let testToClient = fn(t: Test) {
   let config = _config("");
   let allocation = _allocation(config);
-  let six = Bytes.fromHex("20010db8000000000000000000000001");
-  let peer = Address.V6(5000, six);
   T.isNull(t, toClient(allocation, first, "in"));
   _ask(t, allocation, config, Method.CreatePerm, [DecodedAttr.XorPeerAddress(first)]);
   let indication = toClient(allocation, first, "in");
   _indicated(t, indication, first, "in");
-  allocation.table.permissions.set(six, Process.now() + 60000);
-  _indicated(t, toClient(allocation, peer, "six"), peer, "six");
+  allocation.table.permissions.set(_sixIp, Process.now() + 60000);
+  _indicated(t, toClient(allocation, _six, "six"), _six, "six");
   T.isTrue(t, decoded(indication).header.tid != decoded(toClient(allocation, first, "in")).header.tid);
   _ask(t, allocation, config, Method.ChannelBind, _bind(0x4000, first));
   T.equal(t, toClient(allocation, first, "in"), encodeChannelData(0x4000, "in", false));
   teardown(allocation);
+  null
+};
+
+// Data of every length a padding can leave, across two words.
+let _sizes = ["", "a", "ab", "abc", "abcd", "abcde"];
+
+// A Data indication as encodeMessage builds it, which dataIndication must match byte for byte.
+let testDataIndication = fn(t: Test) {
+  for (peer in [first, _six]) {
+    for (data in _sizes) {
+      let expected = encodeMessage({ method: Method.Data, class: Class.Indication, length: 0, tid, rest: "", classicCookie: null },
+        [encodeAttribute(DecodedAttr.XorPeerAddress(peer), tid), Attr.Data(data)], null);
+      T.equal(t, dataIndication(peer, data, tid), expected);
+    }
+  }
+  null
+};
+
+// A Send indication of ATTRS, with a FINGERPRINT when MARKED.
+let _indication = fn(attrs: Array<Attr>, marked: Bool): Bytes {
+  encodeMessage({ method: Method.Send, class: Class.Indication, length: 0, tid, rest: "", classicCookie: null }, attrs, null,
+    false, marked) as Bytes
+};
+
+/* sendIndication reads what sendOf does from a Send indication of the usual shape, in any order,
+ * with or without DONT-FRAGMENT and FINGERPRINT. */
+let testSendIndication = fn(t: Test) {
+  let dontFragment = Attr.DontFragment("");
+
+  for (peer in [first, _six]) {
+    let address = encodeAttribute(DecodedAttr.XorPeerAddress(peer), tid);
+
+    for (data in _sizes) {
+      for (attrs in [[address, Attr.Data(data)], [Attr.Data(data), address], [address, dontFragment, Attr.Data(data)]]) {
+        for (marked in [false, true]) {
+          let raw = _indication(attrs, marked);
+          let expected = sendOf(decoded(raw));
+          T.isTrue(t, expected != null);
+          T.equal(t, sendIndication(raw), expected);
+        }
+      }
+    }
+  }
+  null
+};
+
+// sendIndication leaves every other datagram to decodeMessage.
+let testSendIndicationOthers = fn(t: Test) {
+  let address = encodeAttribute(DecodedAttr.XorPeerAddress(first), tid);
+  let data = Attr.Data("abc");
+  let plain = _indication([address, data], true);
+  let flipped = Bytes.slice(plain, 0, plain.len() - 1) + Bytes.u8(plain[plain.len() - 1] ^ 1);
+  let others = [
+    flipped,
+    Bytes.slice(plain, 0, plain.len() - 4),
+    _indication([address], true),
+    _indication([data], true),
+    _indication([address, address, data], true),
+    _indication([address, data, data], true),
+    _indication([address, data, Attr.Software("x")], true),
+    _indication([address, Attr.DontFragment("x"), data], true),
+    _indication([Attr.XorPeerAddress("\x00\x03\x00\x00\x00\x00\x00\x00"), data], true),
+    _indication([Attr.XorPeerAddress("\x00\x01\x00\x00"), data], true),
+    // An address too short to read, ending the message, must not be read past its end.
+    _indication([data, Attr.XorPeerAddress("")], false),
+    _indication([data, Attr.XorPeerAddress("\x00")], false),
+    _encoded(Class.Indication, Method.Data, [DecodedAttr.XorPeerAddress(first)]),
+    _encoded(Class.Request, Method.Send, [DecodedAttr.XorPeerAddress(first)]),
+    encodeChannelData(0x4000, "in", false),
+    "",
+  ];
+
+  for (raw in others) { T.isNull(t, sendIndication(raw)); }
   null
 };
 
