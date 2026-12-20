@@ -1,7 +1,7 @@
 package turn;
 
 import std.concurrent.Process as Process;
-import type { Inbox, Process, Reply, Scope } from std.concurrent.Process;
+import type { Inbox, Process, Reply } from std.concurrent.Process;
 import std.sys.Date as Date;
 import std.net.Ip as Ip;
 import type { Limit } from quiver.Sockets;
@@ -85,10 +85,11 @@ enum _Ask { Allows(ip: Bytes, reply: Reply<Bool>); }
  * the same however its datagrams are spread across them. */
 export typedef Shared = { let process: Process<_Ask>; };
 
-// Starts a shared limiter for SET in SCOPE, which counts every request it is asked about.
-export let share = fn(set: RateLimit, scope: Scope): Shared {
+/* Starts a shared limiter for SET, which counts every request it is asked about; the caller owns
+ * it, so it ends with the caller. */
+export let share = fn(set: RateLimit): Shared {
   {
-    process: Process.spawnIn<_Ask>(scope, fn(inbox: Inbox<_Ask>) {
+    process: Process.spawn<_Ask>(fn(inbox: Inbox<_Ask>) {
       let every: Limit<Bytes> = { window: set.window, max: set.max, counts: fn(_: Bytes): Bool { true } };
       let limiter = new Limiter<Bytes>(every);
 

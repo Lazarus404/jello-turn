@@ -1,7 +1,7 @@
 package turn;
 
 import std.concurrent.Process as Process;
-import type { Exit, Inbox, Process, Scope } from std.concurrent.Process;
+import type { Exit, Inbox, Process } from std.concurrent.Process;
 import std.crypto.Random as Random;
 import type { HashMap } from std.core.HashMap;
 import { HashMap } from std.core.HashMap;
@@ -62,14 +62,16 @@ let _BATCH = 64;
 let _ELSEWHERE = 1000;
 
 /* Serves SOCKET, one copy of a plain UDP listener, by CONTEXT, asking SHARED about requests when
- * there is a limit: it answers each client's requests,
- * holds the allocations its clients make, polling their relays with SOCKET in one set, and relays
- * both ways itself, so that no datagram passes between processes. Its INBOX takes what another
- * allocation hairpins to one of its relays and the reminders it sets for each lapse. It holds no
- * state for a client without an allocation. Ending, however it does, it tears down every
- * allocation it holds. */
+ * there is a limit: it answers each client's requests, holds the allocations its clients make,
+ * polling their relays with SOCKET in one set, and relays both ways itself, so that no datagram
+ * passes between processes. Its INBOX takes what another allocation hairpins to one of its relays,
+ * the reminders it sets for each lapse, and what the listener is to send from it. It holds no state
+ * for a client without an allocation. Ending, however it does, it tears down the allocations it
+ * holds, as far as an exit's budget allows, and the registry frees the rest. */
 let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<Shard>) {
   let self = Process.self(inbox);
+  // What names this worker as a relay's owner, as copies of its process value do not compare equal.
+  let key = Random.bytes(8);
   let (terms, identity, registry) = (context.terms, context.identity, context.registry);
   let decode = decoder(context.classic);
   let local = (socket.localIp(), socket.port());
@@ -112,7 +114,7 @@ let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<S
    * allocation it makes. */
   let allocate = fn(address: SocketAddress, peer: Peer, message: Message, ?login: Login): Bytes {
     let plan = match (check(message, peer, terms, identity, false, login)) { Refused(refused) => { return refused; }, Accepted(value) => value };
-    let (answered, opened) = open(message, peer, plan, terms, identity, registry, Random.bytes(8), false, login, Owner.Worker(self));
+    let (answered, opened) = open(message, peer, plan, terms, identity, registry, Random.bytes(8), false, login, Owner.Worker(self, key));
 
     if (let is Allocation as allocation = opened) {
       made++;
@@ -247,7 +249,7 @@ let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<S
       Socket(key) => drain(key),
       /* A hairpin for a relay this worker no longer holds, which a stale note sent here, goes on to
        * the relay's owner now, if that is not this worker, as the registry said within the last
-       * while. */
+       * while; an owner that does not take it, as one that has ended, is asked about again next. */
       Message(Hairpin(to, source, data)) => match (owners.get(to)) {
         null => {
           let now = Process.now();
@@ -259,7 +261,7 @@ let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<S
             elsewhere.set(to, (found, now + _ELSEWHERE));
             found
           };
-          if (match (owner) { Worker(other) => other != self, _ => true }) { handOver(owner, to, source, data); };
+          if (match (owner) { Worker(_, other) => other != key, _ => true } && !handOver(owner, to, source, data)) { elsewhere.remove(to); };
         },
         address => match (clients.get(address)) { null => null, client => send(address, toClient(client.allocation, source, data)) },
       },
@@ -271,6 +273,7 @@ let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<S
           if (client.allocation.lapses <= now) { end(client); } else if (client.armed <= now) { arm(client); };
         },
       },
+      Message(Send(data, host, port)) => { try { socket.sendToHost(data, host, port); } catch (_) { null }; },
       Timeout => null,
     };
 
@@ -284,43 +287,82 @@ let _work = fn(socket: Socket, context: Context, shared: ?Shared, inbox: Inbox<S
   }
 };
 
+// How long, in milliseconds, a worker must have run for one that ends to be started again at once.
+let _SETTLED = 1000;
+
+/* What a listener's supervisor is told: that the worker at INDEX has ended, or is due to be started
+ * again; or DATA to send to HOST and PORT. */
+enum _Watch { Ended(index: I32); Start(index: I32); Send(data: Bytes, host: Bytes, port: I32); }
+
+// A worker, when it was started, and whether it is yet to end.
+typedef _Slot = { let worker: Process<Shard>; let started: I64; let running: Bool; };
+
+// A copy of the listening socket at HOST and PORT, shared with others when SHARED.
+let _listening = fn(host: Bytes, port: I32, shared: Bool): Socket {
+  let socket = Udp.bind(host, port, shared);
+  socket.reportHeaders(true);
+  socket
+};
+
+/* Runs a worker for each of SOCKETS, copies of the listening socket at HOST and PORT, shared with
+ * others when SHARED, by CONTEXT, with the shared limiter when there is a limit, which it owns. A
+ * worker owns its socket, so when one ends, however it does, another is started on a new copy; its
+ * clients ask for new allocations. One that ends before it has settled, or whose copy cannot be
+ * made, is started again only once it would have settled, so that a worker that cannot run does
+ * not spin. WATCH is told of each worker that ends, and what to send, which the first running
+ * worker sends from its socket. */
+let _supervise = fn(sockets: Array<Socket>, host: Bytes, port: I32, shared: Bool, context: Context, watch: Inbox<_Watch>) {
+  let self = Process.self(watch);
+  let limiter = match (context.limit) { null => null, set => share(set) };
+  let start = fn(index: I32, socket: Socket): _Slot {
+    let worker = Process.spawn<Shard>(fn(mail: Inbox<Shard>) { _work(socket, context, limiter, mail); });
+    Process.monitor(worker, self, fn(_: Exit): _Watch { _Watch.Ended(index) });
+    { worker: worker, started: Process.now(), running: true }
+  };
+  let slots = Array.new<_Slot>(0);
+  for (index, socket in sockets) { slots.push(start(index, socket)); }
+
+  while (true) {
+    match (watch.receive()) {
+      Send(data, to, at) => { for (slot in slots) { if (slot.running && slot.worker.send(Shard.Send(data, to, at))) { break; }; } },
+      Ended(index) => {
+        slots[index].running = false;
+        let lived = Process.now() - slots[index].started;
+        watch.sendAfter(lived < _SETTLED as I64 ? (_SETTLED as I64 - lived) as I32 : 0, _Watch.Start(index));
+      },
+      Start(index) => {
+        let socket = try { _listening(host, port, shared) } catch (_) { null };
+        if (let is Socket as fresh = socket) { slots[index] = start(index, fresh); } else { watch.sendAfter(_SETTLED, _Watch.Start(index)); };
+      },
+    };
+  }
+};
+
 /* Serves a plain UDP listener at HOST and PORT by CONTEXT with COUNT workers, each with a copy of
- * the listener's socket, which the system spreads clients across where it can. The server's own
- * process sends what it is given, as RFC 5780 has another endpoint's reply come from this one,
- * and ends should a worker end, taking the others with it.
+ * the listener's socket, which the system spreads clients across where it can, and restarted
+ * should it end. What the server's own process is given to send, as RFC 5780 has another
+ * endpoint's reply come from this one, goes out through a worker's copy.
  * @throws Bytes when a socket cannot be bound. */
 export let serveWorkers = fn(host: Bytes, port: I32, count: I32, context: Context): Server<Outgoing> {
-  let sockets = [Udp.bind(host, port, count > 1)];
+  let sockets = [_listening(host, port, count > 1)];
   let listeningPort = sockets[0].port();
 
   try {
-    while (sockets.len() < count) { sockets.push(Udp.bind(host, listeningPort, true)); }
+    while (sockets.len() < count) { sockets.push(_listening(host, listeningPort, true)); }
   } catch (e) {
     for (socket in sockets) { socket.close(); }
     throw e;
   };
-  for (socket in sockets) { socket.reportHeaders(true); }
 
   let process = Process.spawn<Outgoing>(fn(inbox: Inbox<Outgoing>) {
-    let sender = sockets[0].sender();
+    let supervisor = Process.spawn<_Watch>(fn(watch: Inbox<_Watch>) { _supervise(sockets, host, listeningPort, count > 1, context, watch); });
 
-    Process.scoped(fn(scope: Scope) {
-      let shared = match (context.limit) { null => null, set => share(set, scope) };
-      let workers = sockets.map(fn(socket: Socket): Process<Shard> {
-        Process.spawnIn<Shard>(scope, fn(mail: Inbox<Shard>) { _work(socket, context, shared, mail); })
-      });
-
-      while (true) {
-        match (inbox.receiveWithin(1000)) {
-          null => {
-            for (worker in workers) {
-              if (let is Exit as how = worker.exited()) { throw `UDP worker ended: ${Std.string(how)}`; };
-            }
-          },
-          Send(data, to, at) => { try { sender.sendToHost(data, to, at); } catch (_) { null }; },
-        };
-      }
-    });
+    while (true) {
+      match (inbox.receiveWithin(1000)) {
+        null => if (let is Exit as how = supervisor.exited()) { throw `UDP workers ended: ${Std.string(how)}`; },
+        Send(data, to, at) => { supervisor.send(_Watch.Send(data, to, at)); },
+      };
+    }
   });
   new Server(process, listeningPort)
 };

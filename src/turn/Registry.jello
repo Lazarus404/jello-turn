@@ -2,7 +2,7 @@ package turn;
 
 import std.concurrent.Process as Process;
 import std.crypto.Random as Random;
-import type { Inbox, Process, Reply } from std.concurrent.Process;
+import type { Exit, Inbox, Process, Reply } from std.concurrent.Process;
 import type { HashMap } from std.core.HashMap;
 import { HashMap } from std.core.HashMap;
 import type { Socket } from std.net.Udp;
@@ -11,9 +11,10 @@ import { Command, Shard } from turn.Session;
 import type { Outgoing } from quiver.Udp;
 
 enum Request {
-  Claim(username: Bytes, token: Bytes, reply: Reply<Bool>);
+  Claim(username: Bytes, token: Bytes, owner: ?Owner, reply: Reply<Bool>);
   Bind(relay: Address, owner: Owner, token: Bytes);
   Free(token: Bytes);
+  Release(worker: Bytes);
   Find(relay: Address, reply: Reply<Owner>);
   Reserve(token: Bytes, socket: Socket, v6: Bool);
   Take(token: Bytes, v6: Bool, reply: Reply<Held>);
@@ -39,21 +40,23 @@ typedef Reservation = {
 };
 
 /* What owns a relay address, if anything: an allocation's own process, or the worker that holds
- * a plain UDP client's allocation; a reply cannot be null. */
-export enum Owner { Allocation(value: Process<Command>); Worker(value: Process<Shard>); Nobody; }
+ * a plain UDP client's allocation, with the KEY that names that worker, as copies of a process
+ * value do not compare equal; a reply cannot be null. */
+export enum Owner { Allocation(value: Process<Command>); Worker(value: Process<Shard>, key: Bytes); Nobody; }
 
 // Hands DATA from SOURCE, one of this server's relays, to OWNER, as for its relay TO; whether it took it.
 export let handOver = fn(owner: Owner, to: Address, source: Address, data: Bytes): Bool {
   match (owner) {
     Allocation(process) => process.send(Command.Hairpin(source, data)),
-    Worker(process) => process.send(Shard.Hairpin(to, source, data)),
+    Worker(process, _) => process.send(Shard.Hairpin(to, source, data)),
     Nobody => false,
   }
 };
 
 /* The server-wide state: allocations held by each username, and the allocation each relay address
  * belongs to, which traffic between two of this server's relays is handed to. Each allocation's
- * share of both is kept under the token it was started with, which frees it all at once. It also
+ * share of both is kept under the token it was started with, which frees it all at once, and what
+ * a worker's allocations held is freed when that worker ends. It also
  * holds the ports EVEN-PORT reserves, each for HOLD milliseconds or until it is taken, whichever is
  * first, the allocation each connection id of a TCP relay belongs to, and the ports TCP relays
  * listen on, and the UDP servers that RFC 5780 answers from, by the endpoint each serves. */
@@ -70,6 +73,42 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
       let links = new HashMap<I32, Tuple<Process<Command>, Bytes>>();
       let listening = new HashMap<Address, Bytes>();
       let endpoints = new HashMap<Address, Process<Outgoing>>();
+      /* The key of the worker that started each allocation, by its token, and of each worker that
+       * has, which is watched so that what it started is freed when it ends. */
+      let holders = new HashMap<Bytes, Bytes>();
+      let watched = new HashMap<Bytes, Bool>();
+      let self = Process.self(inbox);
+
+      // Notes that the allocation started with TOKEN is OWNER's, when OWNER is a worker.
+      let own = fn(token: Bytes, owner: ?Owner) {
+        if (let is Owner as named = owner) {
+          if (let Worker(worker, key) = named) {
+            holders.set(token, key);
+            if (watched.get(key) == null) {
+              watched.set(key, true);
+              Process.monitor(worker, self, fn(_: Exit): Request { Request.Release(key) });
+            };
+          };
+        };
+      };
+
+      // Frees what the allocation started with TOKEN holds; a relay a newer allocation has bound since is left alone.
+      let free = fn(token: Bytes) {
+        if (let is Bytes as username = claims.get(token)) {
+          let count = counts.get(username) ?? 0;
+          if (count <= 1) { counts.remove(username); } else { counts.set(username, count - 1); };
+          claims.remove(token);
+        };
+
+        for (relay in bound.get(token) ?? Array.new<Address>(0)) {
+          if (match (relays.get(relay)) { null => false, owner => owner.1 == token }) { relays.remove(relay); };
+        }
+        bound.remove(token);
+        holders.remove(token);
+
+        for (id in links.keys()) { if ((links.get(id) as Tuple<Process<Command>, Bytes>).1 == token) { links.remove(id); }; }
+        for (port in listening.keys()) { if (listening.get(port) == token) { listening.remove(port); }; }
+      };
 
       while (true) {
         // Closes the holds that have ended, and finds how long until the next does.
@@ -91,37 +130,31 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
 
         match (match (wait) { -1 => inbox.receive(), ms => inbox.receiveWithin(ms) }) {
           null => null,
-          Claim(username, token, reply) => {
+          Claim(username, token, owner, reply) => {
             let count = counts.get(username) ?? 0;
             let allowed = quota == 0 || count < quota;
 
             if (allowed) {
               counts.set(username, count + 1);
               claims.set(token, username);
+              own(token, owner);
             };
             reply.send(allowed);
           },
           Bind(relay, owner, token) => {
+            own(token, owner);
             relays.set(relay, (owner, token));
             let held = bound.get(token) ?? Array.new<Address>(0);
             held.push(relay);
             bound.set(token, held);
           },
-          // A relay a newer allocation has bound since is left alone.
-          Free(token) => {
-            if (let is Bytes as username = claims.get(token)) {
-              let count = counts.get(username) ?? 0;
-              if (count <= 1) { counts.remove(username); } else { counts.set(username, count - 1); };
-              claims.remove(token);
-            };
-
-            for (relay in bound.get(token) ?? Array.new<Address>(0)) {
-              if (match (relays.get(relay)) { null => false, owner => owner.1 == token }) { relays.remove(relay); };
-            }
-            bound.remove(token);
-
-            for (id in links.keys()) { if ((links.get(id) as Tuple<Process<Command>, Bytes>).1 == token) { links.remove(id); }; }
-            for (port in listening.keys()) { if (listening.get(port) == token) { listening.remove(port); }; }
+          Free(token) => free(token),
+          // A worker that has ended may not have freed all it held, as an exit's budget is bounded.
+          Release(worker) => {
+            watched.remove(worker);
+            let tokens = Array.new<Bytes>(0);
+            for (token, key in holders) { if (key == worker) { tokens.push(token); }; }
+            for (token in tokens) { free(token); }
           },
           Link(allocation, token, reply) => {
             let id = 0;
@@ -163,11 +196,11 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
   }
 };
 
-/* Counts the allocation started with TOKEN against USERNAME's quota, if it has room; null, for no
- * credentials, is never limited. */
-export let claim = fn(registry: Registry, token: Bytes, ?username: Bytes): Bool {
+/* Counts the allocation started with TOKEN, which OWNER will hold, against USERNAME's quota, if it
+ * has room; null, for no credentials, is never limited. */
+export let claim = fn(registry: Registry, token: Bytes, ?username: Bytes, ?owner: Owner): Bool {
   if (username == null) { return true; };
-  Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username as Bytes, token, reply) })
+  Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username as Bytes, token, owner, reply) })
 };
 
 /* Names OWNER, of the allocation started with TOKEN, as the owner of RELAY, and of others bound,

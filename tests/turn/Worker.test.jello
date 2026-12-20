@@ -10,7 +10,11 @@ import type { Running } from turn.Listen;
 import { listen } from turn.Listen;
 import { start as startAuth } from turn.Auth;
 import type { Auth } from turn.Auth;
-import { start } from turn.Registry;
+import type { Registry } from turn.Registry;
+import { bind, claim, find, Owner, start } from turn.Registry;
+import { portOf } from turn.Stun;
+import type { Inbox, Process } from std.concurrent.Process;
+import type { Shard } from turn.Session;
 import { codeOf, decoded, identity, nonceOf, relayedOf } from turn.Client;
 import { Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, longTermKey, Message, Method } from packet.Stun;
 
@@ -28,10 +32,11 @@ let _exchange = fn(socket: Socket, port: I32, raw: Bytes): Message {
   decoded(match (socket.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data })
 };
 
-// A plain UDP listener on the loopback with EXTRA in its config, needing credentials with AUTH.
-let _serve = fn(extra: Bytes, ?auth: Auth): Running {
+/* A plain UDP listener on the loopback with EXTRA in its config, needing credentials with AUTH,
+ * whose allocations REGISTRY keeps, a new one with a quota of one by default. */
+let _serve = fn(extra: Bytes, ?auth: Auth, ?registry: Registry): Running {
   listen({ transport: Transport.Udp, secure: false, host: "127.0.0.1", port: 0 }, parse("relay_port_min: 51600\nrelay_port_max: 51609\n" + extra),
-    identity, auth, start(1), null)
+    identity, auth, registry ?? start(1), null)
 };
 
 let _transport = encodeAttribute(DecodedAttr.RequestedTransport(17), "");
@@ -108,5 +113,88 @@ let testBurst = fn(t: Test) {
   T.equal(t, _exchange(bystander, open.port, _encoded(tid, Method.Binding, [])).header.class, Class.Success);
   open.stop();
   for (socket in [client, peer, bystander]) { socket.close(); }
+  null
+};
+
+/* A worker that ends is started again on its socket, and what its allocations held is freed: the
+ * relay port, and the quota, which another client then has. */
+let testRestarted = fn(t: Test) {
+  let auth = startAuth("example.org", [{ name: "alice", password: "secret" }], "", identity);
+  let registry = start(1);
+  let open = _serve("workers: 1\n", auth, registry);
+  let (first, second, bystander) = (Udp.bind("127.0.0.1", 0), Udp.bind("127.0.0.1", 0), Udp.bind("127.0.0.1", 0));
+  let relay = relayedOf(_signedAllocate(first, open.port)) as Address;
+
+  match (find(registry, relay)) { Worker(worker, _) => worker.stop(), _ => T.isTrue(t, false) };
+  let answered = false;
+  let tries = 0;
+  while (!answered && tries < 10) {
+    tries++;
+    bystander.sendToHost(_encoded(tid, Method.Binding, []), "127.0.0.1", open.port);
+    answered = bystander.receiveWithin(2048, 500) != null;
+  }
+  T.isTrue(t, answered);
+  T.equal(t, find(registry, relay), Owner.Nobody);
+  let freed = Udp.bind("127.0.0.1", portOf(relay));
+  freed.close();
+  T.equal(t, _signedAllocate(second, open.port).header.class, Class.Success);
+  open.stop();
+  for (socket in [first, second, bystander]) { socket.close(); }
+  null
+};
+
+/* A worker that ends has every allocation it started freed, its quota with it, whether or not it
+ * had bound a relay yet, and another worker's are left alone. */
+let testReleased = fn(t: Test) {
+  let registry = start(3);
+  let (gone, kept) = (Process.spawn<Shard>(fn(inbox: Inbox<Shard>) { inbox.receive(); }), Process.spawn<Shard>(fn(inbox: Inbox<Shard>) { inbox.receive(); }));
+  let (one, two) = (Address.V4(51600, Bytes.fromHex("7f000001")), Address.V4(51601, Bytes.fromHex("7f000001")));
+  T.isTrue(t, claim(registry, "a", "bob", Owner.Worker(gone, "gone")));
+  T.isTrue(t, claim(registry, "b", "bob", Owner.Worker(kept, "kept")));
+  T.isTrue(t, claim(registry, "c", "bob", Owner.Worker(gone, "gone")));
+  bind(registry, one, Owner.Worker(gone, "gone"), "a");
+  bind(registry, two, Owner.Worker(kept, "kept"), "b");
+  T.equal(t, claim(registry, "d", "bob"), false);
+
+  gone.stop();
+  let tries = 0;
+  while (find(registry, one) != Owner.Nobody && tries < 100) {
+    tries++;
+    Process.sleep(10);
+  }
+  T.equal(t, find(registry, one), Owner.Nobody);
+  T.isTrue(t, match (find(registry, two)) { Worker(_, key) => key == "kept", _ => false });
+  T.equal(t, (claim(registry, "d", "bob"), claim(registry, "e", "bob"), claim(registry, "f", "bob")), (true, true, false));
+  kept.stop();
+  null
+};
+
+/* Clients of two listeners, and so of two workers, relay to each other through the server, each
+ * hairpin handed from one worker to the other. */
+let testCrossing = fn(t: Test) {
+  let registry = start(0);
+  let (one, two) = (_serve("server_ip: 192.0.2.10\nworkers: 1\n", null, registry), _serve("server_ip: 192.0.2.10\nworkers: 1\n", null, registry));
+  let (a, b) = (Udp.bind("127.0.0.1", 0), Udp.bind("127.0.0.1", 0));
+  let ra = relayedOf(_exchange(a, one.port, _encoded(tid, Method.Allocate, [_transport]))) as Address;
+  let rb = relayedOf(_exchange(b, two.port, _encoded(tid, Method.Allocate, [_transport]))) as Address;
+  T.isTrue(t, match ((find(registry, ra), find(registry, rb))) { (Worker(_, x), Worker(_, y)) => x != y, _ => false });
+
+  for ((socket, port, peer) in [(a, one.port, rb), (b, two.port, ra)]) {
+    T.equal(t, _exchange(socket, port, _encoded(tid, Method.CreatePerm, [encodeAttribute(DecodedAttr.XorPeerAddress(peer), tid)])).header.class,
+      Class.Success);
+  }
+  for ((sender, port, to, heard, source) in [(a, one.port, rb, b, ra), (b, two.port, ra, a, rb)]) {
+    sender.sendToHost(_encoded(tid, Method.Send, [encodeAttribute(DecodedAttr.XorPeerAddress(to), tid), Attr.Data("hi")], null, Class.Indication),
+      "127.0.0.1", port);
+    let message = decoded(match (heard.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data });
+    T.equal(t, (message.header.class, message.header.method), (Class.Indication, Method.Data));
+    T.equal(t, message.first(fn(value: DecodedAttr): Bool { if (let XorPeerAddress(_) = value) { true } else { false } }),
+      DecodedAttr.XorPeerAddress(source));
+    T.isTrue(t, message.attrs.first(fn(attr: Attr): Bool { if (let Data(value) = attr) { value == "hi" } else { false } }) != null);
+  }
+  one.stop();
+  two.stop();
+  a.close();
+  b.close();
   null
 };

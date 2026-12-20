@@ -43,6 +43,10 @@ export enum Command {
 }
 
 /* What a plain UDP worker is sent: DATA another of this server's relays, at SOURCE, sent to its
- * relay at TO; or that the allocation of the client at CLIENT, the SERIAL one the worker made, may
- * have lapsed. */
-export enum Shard { Hairpin(to: Address, source: Address, data: Bytes); Lapse(client: SocketAddress, serial: I32); }
+ * relay at TO; that the allocation of the client at CLIENT, the SERIAL one the worker made, may
+ * have lapsed; or DATA to send from its socket to HOST and PORT. */
+export enum Shard {
+  Hairpin(to: Address, source: Address, data: Bytes);
+  Lapse(client: SocketAddress, serial: I32);
+  Send(data: Bytes, host: Bytes, port: I32);
+}

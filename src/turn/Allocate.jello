@@ -439,7 +439,7 @@ let _opened = fn(port: Port, terms: Terms, registry: Registry, v6: Bool, adverti
  * with ADDRESS-ERROR-CODE. */
 export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, identity: Identity, registry: Registry,
   token: Bytes, stream: Bool, ?login: Login, ?owner: Owner): Tuple<Bytes, ?Allocation> {
-  if (!claim(registry, token, usernameOf(login))) { return (refuse(message, 486, "Allocation Quota Reached", identity, login), null); };
+  if (!claim(registry, token, usernameOf(login), owner)) { return (refuse(message, 486, "Allocation Quota Reached", identity, login), null); };
 
   let tid = message.header.tid;
   let relays = Array.new<Relay>(0);

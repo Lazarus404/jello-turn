@@ -63,17 +63,25 @@ export let decoded = fn(raw: ?Bytes): Message {
   match (decodeMessage(raw as Bytes)) { Message(value) => value, Malformed => { throw "malformed reply"; } }
 };
 
-/* Reads STREAM until a whole STUN message is in, waiting at most WAIT milliseconds for each
- * read; null when it closes or goes quiet first. */
-export let readMessage = fn(stream: Stream, wait: I32): ?Bytes {
-  let reply = "";
+/* Reads STREAM until a whole STUN message or ChannelData is in, or what it holds cannot be one,
+ * waiting at most WAIT milliseconds for each read, and gives it with what the same reads took after
+ * it; null when the stream closes or goes quiet first. */
+export let readFrame = fn(stream: Stream, wait: I32): ?Tuple<Bytes, Bytes> {
+  let read = "";
 
-  while (frameLength(reply) == 0) {
+  while (frameLength(read) == 0) {
     let more = stream.readWithin(2048, wait);
     if (more == null || more == "") { return null; };
-    reply += more as Bytes;
+    read += more as Bytes;
   }
-  reply
+  let length = frameLength(read);
+  // What is not a frame at all is given whole, for the caller to find malformed.
+  length < 0 ? (read, "") : (read.slice(0, length), read.slice(length, read.len() - length))
+};
+
+// The first whole frame readFrame takes from STREAM, losing what followed it.
+export let readMessage = fn(stream: Stream, wait: I32): ?Bytes {
+  match (readFrame(stream, wait)) { null => null, read => read.0 }
 };
 
 /* Sends RAW to the server at HOST and PORT from a new socket, and gives the reply with the
