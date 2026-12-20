@@ -1,0 +1,9 @@
+realm: example.org
+server_ip: 203.0.113.10
+certificates:
+  cert: /etc/jello-turn/turn.example.org.crt
+  key: /etc/jello-turn/turn.example.org.key
+users:
+  - {name: alice, password: secret}
+shared_secret: change-me
+quota: 10

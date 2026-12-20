@@ -57,6 +57,117 @@ quota: 10
 
 Secure listeners need a certificate that the hostname clients dial is covered by; browsers refuse `turns:` otherwise. Give `cert` and `key` as PEM files. The files are read every `watch_ms`, and a renewed pair, seen on two reads in a row, is used for connections made from then on, leaving open ones as they are, so a renewal takes up to twice `watch_ms`. A pair that does not load at start-up stops the server; one that does not load on a renewal is reported on standard error, and the old one stays in use.
 
+`cert` is the certificate followed by any intermediate certificates, and `key` is its unencrypted private key. RSA and ECDSA P-256 keys both work. The examples below use `turn.example.org` for the server's hostname, and `/etc/jello-turn` for where its files are kept.
+
+#### A certificate from Let's Encrypt
+
+For a server that clients reach by a public hostname, get a free certificate from [Let's Encrypt](https://letsencrypt.org) with certbot. Its standalone mode answers the challenge itself, so port 80 must be free and reachable from the internet while it runs, and the hostname's DNS must already point at the server.
+
+Install certbot:
+
+```bash
+sudo apt install certbot     # Debian, Ubuntu
+sudo dnf install certbot     # Fedora, RHEL
+brew install certbot         # macOS
+```
+
+certbot keeps its files where only root can read them, so copy them to where jello-turn can, each time a certificate is issued or renewed, with a deploy hook. Save this as `/usr/local/sbin/jello-turn-certs`, with `turn` as the user or group jello-turn runs as:
+
+```sh
+#!/bin/sh
+# Copies a newly issued certificate where jello-turn reads it.
+set -e
+install -d -m 0755 /etc/jello-turn
+install -m 0644 "$RENEWED_LINEAGE/fullchain.pem" /etc/jello-turn/turn.example.org.crt
+install -m 0640 -g turn "$RENEWED_LINEAGE/privkey.pem" /etc/jello-turn/turn.example.org.key
+```
+
+Then make it executable and request the certificate:
+
+```bash
+sudo chmod 755 /usr/local/sbin/jello-turn-certs
+sudo certbot certonly --standalone -d turn.example.org --deploy-hook /usr/local/sbin/jello-turn-certs
+```
+
+certbot remembers the hook, and runs it again after each renewal. The running server picks up the new pair on its own, so it needs no restart.
+
+Renewal works differently on each system:
+
+- **Linux:** the certbot package sets up renewal itself, with a systemd timer (`systemctl list-timers certbot.timer`) or a cron job.
+- **macOS:** Homebrew's certbot does not renew on its own. Add a line like this to root's crontab (`sudo crontab -e`):
+
+  ```text
+  0 3 * * * /opt/homebrew/bin/certbot renew -q
+  ```
+
+  On an Intel Mac the path is `/usr/local/bin/certbot`.
+
+`sudo certbot renew --dry-run` checks that a renewal would work. When port 80 cannot be used, certbot's DNS challenge (`--preferred-challenges dns`, or a plugin for your DNS provider) proves the name without it.
+
+#### A self-signed certificate for testing
+
+On a development machine or a private network, make a certificate yourself with `openssl`. The same command works on Linux, where `openssl` is OpenSSL, and on macOS, where it is LibreSSL. Put every name and address clients will dial in `subjectAltName`:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -pkeyopt ec_param_enc:named_curve -nodes -days 365 \
+  -subj "/CN=turn.example.org" \
+  -addext "subjectAltName=DNS:turn.example.org,IP:203.0.113.10" \
+  -keyout turn.example.org.key -out turn.example.org.crt
+```
+
+Keep `-pkeyopt ec_param_enc:named_curve`. Without it, macOS's LibreSSL writes the curve out in full, and jello-turn refuses that key with `PK - Invalid key tag or value`. For an RSA key instead, replace the two `-pkeyopt` options and `-newkey ec` with `-newkey rsa:2048`.
+
+Browsers and most WebRTC clients refuse a self-signed certificate for `turns:`, unless it is added to the trust store of every machine that connects. So use one only for testing, or where you control the clients.
+
+#### A certificate for trying it on one machine
+
+To try the secure listeners on your own computer, with clients on the same machine, make a self-signed certificate for `localhost`. Save this as `certs.sh` in the folder you start jello-turn from:
+
+```sh
+#!/bin/sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -pkeyopt ec_param_enc:named_curve -nodes -days 365 \
+  -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+  -keyout turn.key -out turn.crt
+```
+
+Then run it as yourself, without `sudo`:
+
+```bash
+chmod +x certs.sh
+./certs.sh
+```
+
+It writes `turn.crt` and `turn.key` beside it. Name them in the config:
+
+```yaml
+certificates:
+  cert: turn.crt
+  key: turn.key
+```
+
+Paths in the config are read from the folder jello-turn is started in, so start it from that folder too. Under `sudo`, the script would make `turn.key` readable only by root, and jello-turn, run as you, would stop with `File.readText: cannot read turn.key`. To fix a key made that way, give both files back to yourself with `sudo chown "$USER" turn.key turn.crt`.
+
+Clients must dial `localhost` or `127.0.0.1`, the only names the certificate covers, and trust it, as with any self-signed certificate.
+
+#### Checking it
+
+With the server running, check that it serves the certificate and that the certificate covers the hostname:
+
+```bash
+openssl s_client -connect turn.example.org:5349 -servername turn.example.org \
+  -verify_hostname turn.example.org </dev/null
+```
+
+Look for `Verify return code: 0 (ok)`. For a self-signed certificate, add `-CAfile turn.example.org.crt` so that `openssl` trusts it. For the `localhost` certificate:
+
+```bash
+openssl s_client -connect 127.0.0.1:5349 -servername localhost \
+  -verify_hostname localhost -CAfile turn.crt </dev/null
+```
+
 ### NAT behaviour discovery (RFC 5780)
 
 RFC 5780 clients ask the server to answer from another address, another port or both, so the server needs four real endpoints: each of its two addresses at each of its two ports. Set `other_ip` and `other_port` and list a plain UDP listener at each of the four, at specific hosts, not `0.0.0.0` or `::`. The two addresses are `server_ip` (or `server_ip6`, by the family of `other_ip`) and `other_ip`; the two ports are that of the first plain UDP listener and `other_port`. Start-up refuses a config that lacks any of the four.

@@ -6,13 +6,13 @@ import { Restart, Strategy } from std.concurrent.Supervisor;
 import { writeText } from std.io.File;
 import type { Certificates, Config, Listener } from turn.Config;
 import { loadConfig } from turn.Config;
-import { secured, watch } from turn.Certs;
-import { checkDiscovery, listen } from turn.Listen;
-import type { Identity } from turn.Stun;
-import type { Auth, Tokens } from turn.Auth;
-import { start } from turn.Auth;
-import type { Registry } from turn.Registry;
-import { start as startRegistry } from turn.Registry;
+import { secured, watch } from turn.listen.Certs;
+import { checkDiscovery, listen } from turn.listen.Listen;
+import type { Identity } from turn.stun.Stun;
+import type { Auth, Tokens } from turn.stun.Auth;
+import { start } from turn.stun.Auth;
+import type { Registry } from turn.allocation.Registry;
+import { start as startRegistry } from turn.allocation.Registry;
 
 let _exit = fn(message: Bytes) {
   writeText("/dev/stderr", message + "\n");

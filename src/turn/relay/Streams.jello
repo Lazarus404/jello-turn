@@ -1,0 +1,184 @@
+package turn.relay;
+
+/* The peer connections of a TCP relay (RFC 6062): a peer's connection to the relay, or one the
+ * client's Connect made to a peer, is held until the client takes it with a ConnectionBind on a
+ * connection of its own, when the two are joined; the first is announced to the client. */
+
+import std.concurrent.Process as Process;
+import std.crypto.Random as Random;
+import type { Inbox, Process } from std.concurrent.Process;
+import std.net.Ip as Ip;
+import std.net.Tcp as Tcp;
+import type { Stream } from std.net.Tcp;
+import std.net.Wait as Wait;
+import type { Login } from turn.stun.Auth;
+import type { Address, Message } from packet.Stun;
+import { Class, DecodedAttr, encodeAttribute, encodeMessage, Method } from packet.Stun;
+import type { Allocation, Held } from turn.allocation.Allocate;
+import { after, anyHost, isTcp, isV6, refuse, refuseUnknown, relayAddress, succeed } from turn.allocation.Allocate;
+import { forbidden, peersOf, permitted } from turn.relay.Data;
+import { ipOf, portOf } from turn.stun.Stun;
+import { link, unlink } from turn.allocation.Registry;
+import type { Command, SessionMessage } from turn.allocation.Session;
+import { Bound } from turn.allocation.Session;
+import { toAddress } from turn.stun.Stun;
+
+// How long, in seconds, a peer's connection waits for its client to take it.
+let _HOLD = 30;
+
+// The most peer connections one allocation holds at once; those over it are closed.
+let _MAX_HELD = 64;
+
+// How long, in milliseconds, a Connect waits for its peer to answer.
+let _DIAL = 5000;
+
+// The most bytes a join moves in one read.
+let _CHUNK = 65536;
+
+// MESSAGE's CONNECTION-ID, or null when it has none.
+export let connectionOf = fn(message: Message): ?I32 {
+  match (message.first(fn(value: DecodedAttr): Bool { if (let ConnectionId(_) = value) { true } else { false } })) {
+    ConnectionId(id) => id,
+    _ => null,
+  }
+};
+
+/* Holds STREAM, a connection ALLOCATION has with PEER, for its client to take, and gives the id the
+ * client takes it by. */
+let _hold = fn(allocation: Allocation, peer: Address, stream: Stream): I32 {
+  let id = link(allocation.registry, allocation.process as Process<Command>, allocation.token);
+  allocation.held.set(id, { peer, stream, ends: after(_HOLD) });
+  id
+};
+
+/* Takes the connection the listener of ALLOCATION's relay number INDEX has waiting, and holds it
+ * for the client when its peer has a permission and there is room, closing it otherwise. The
+ * ConnectionAttempt
+ * indication that tells the client of a connection held; null when it holds none. */
+export let announce = fn(allocation: Allocation, index: I32): ?Bytes {
+  let accepted = try { allocation.streams[index].listener.acceptWithin(0) } catch (_) { null };
+
+  if (let is Stream as stream = accepted) {
+    if (let is Address as peer = toAddress(stream.peerIp(), stream.peerPort())) {
+      if (permitted(allocation, peer) && allocation.held.size() + allocation.dialling.size() < _MAX_HELD) {
+        let id = _hold(allocation, peer, stream);
+        let tid = Random.bytes(12);
+        return encodeMessage({ method: Method.ConnectionAttempt, class: Class.Indication, length: 0, tid, rest: "", classicCookie: null },
+          [encodeAttribute(DecodedAttr.XorPeerAddress(peer), tid), encodeAttribute(DecodedAttr.ConnectionId(id), tid)], null);
+      };
+    };
+    stream.close();
+  };
+  null
+};
+
+/* Answers a Connect on ALLOCATION, made with LOGIN: 437 on an allocation that is not TCP, 400 for
+ * no peer, 443 for one in a family it has no relay in, 403 for one with no permission or that
+ * is forbidden, as a permission's port is not checked for, 446 for
+ * one it holds a connection to already and 486 for more connections than it holds. Otherwise the
+ * peer is dialled from the relay's own port by a process of its own, which leaves the relay
+ * serving, and the answer is its Dialled command's; null until then. */
+export let connect = fn(allocation: Allocation, message: Message, ?login: Login): ?Bytes {
+  let identity = allocation.identity;
+  if (let is Bytes as unknown = refuseUnknown(message, identity, login)) { return unknown; };
+  if (!isTcp(allocation)) { return refuse(message, 437, "Allocation Mismatch", identity, login); };
+  let peers = peersOf(message);
+  if (peers.len() == 0) { return refuse(message, 400, "Bad Request", identity, login); };
+  let peer = peers[0];
+  let v6 = isV6(peer);
+  let relay = relayAddress(allocation, v6);
+  if (relay == null) { return refuse(message, 443, "Peer Address Family Mismatch", identity, login); };
+
+  if (!permitted(allocation, peer) || forbidden(peer, relay as Address, allocation.client, allocation.terms, identity)) {
+    return refuse(message, 403, "Forbidden", identity, login);
+  };
+
+  if (allocation.dialling.get(peer) != null || allocation.held.values().first(fn(held: Held): Bool { held.peer == peer }) != null) {
+    return refuse(message, 446, "Connection Already Exists", identity, login);
+  };
+  if (allocation.held.size() + allocation.dialling.size() >= _MAX_HELD) { return refuse(message, 486, "Allocation Quota Reached", identity, login); };
+
+  let process = allocation.process as Process<Command>;
+  let local = portOf(relay as Address);
+  allocation.dialling.set(peer, true);
+
+  Process.spawn<Command>(fn(inbox: Inbox<Command>) {
+    let made = try { Tcp.connectFromWithin(anyHost(v6), local, Ip.format(ipOf(peer)), portOf(peer), _DIAL) } catch (_) { null };
+    process.send(Command.Dialled(message, login, peer, made));
+  });
+  null
+};
+
+/* The answer to the Connect for MESSAGE, made with LOGIN, once PEER was dialled with OUTCOME:
+ * the connection is held for the client to take, and its id sent, or it is 447. */
+export let dialled = fn(allocation: Allocation, message: Message, login: ?Login, peer: Address, outcome: ?Stream): Bytes {
+  allocation.dialling.remove(peer);
+  let identity = allocation.identity;
+
+  match (outcome) {
+    null => refuse(message, 447, "Connection Timeout or Failure", identity, login),
+    stream => succeed(message, [encodeAttribute(DecodedAttr.ConnectionId(_hold(allocation, peer, stream)), message.header.tid)], identity, login),
+  }
+};
+
+/* Gives the session SESSION the connection held under ID, if ALLOCATION holds one and USERNAME is
+ * the one it was made for, after which it is the session's to end. */
+export let takeHeld = fn(allocation: Allocation, id: I32, username: ?Bytes, session: Process<SessionMessage>): Bound {
+  if (username != allocation.owner) { return Bound.Wrong; };
+
+  match (allocation.held.get(id)) {
+    null => Bound.Unknown,
+    held => {
+      allocation.held.remove(id);
+      unlink(allocation.registry, id);
+      allocation.taken.set(id, session);
+      Bound.Taken(held.stream)
+    },
+  }
+};
+
+/* Closes the connections ALLOCATION has held for longer than it keeps them, and gives how long
+ * until the next is due to be, in milliseconds, or -1 when it holds none. */
+export let lapse = fn(allocation: Allocation): I64 {
+  let now = Process.now();
+  let next = -1 as I64;
+
+  for (id in allocation.held.keys()) {
+    let held = allocation.held.get(id) as Held;
+
+    if (held.ends <= now) {
+      held.stream.close();
+      allocation.held.remove(id);
+      unlink(allocation.registry, id);
+    } else if (next < 0 || held.ends - now < next) {
+      next = held.ends - now;
+    };
+  }
+  next
+};
+
+/* Joins the connections CLIENT and PEER: what the client sent past its request, REST, goes to the
+ * peer first, and then each side's bytes go to the other until either ends. Both are closed by the
+ * process that owns them. */
+export let join = fn(client: Stream, peer: Stream, rest: Bytes) {
+  let inbox = new Inbox<SessionMessage>();
+  let sources = [Wait.stream(client), Wait.stream(peer)];
+
+  try {
+    if (rest.len() > 0) { peer.write(rest); };
+
+    while (true) {
+      match (Wait.any(sources, inbox)) {
+        Socket(index) => {
+          let (source, to) = index == 0 ? (client, peer) : (peer, client);
+
+          match (source.readWithin(_CHUNK, 0)) {
+            null => null,
+            chunk => if (chunk.len() == 0) { return; } else { to.write(chunk); },
+          };
+        },
+        _ => null,
+      };
+    }
+  } catch (_) { null };
+};

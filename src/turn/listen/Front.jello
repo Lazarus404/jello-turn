@@ -1,0 +1,106 @@
+package turn.listen;
+
+import std.concurrent.Process as Process;
+import type { Inbox, Process, Reply } from std.concurrent.Process;
+import std.sys.Date as Date;
+import std.net.Ip as Ip;
+import type { Limit } from quiver.Sockets;
+import { Limiter } from quiver.Sockets;
+import { Outgoing } from quiver.Udp;
+import type { Address, ChannelData } from packet.Stun;
+import { Class, decodeChannelData, decodeMessage, Message, MessageResult, Method } from packet.Stun;
+import type { Config, RateLimit } from turn.Config;
+import type { Auth, Login } from turn.stun.Auth;
+import { authenticate } from turn.stun.Auth;
+import type { Registry } from turn.allocation.Registry;
+import { senderAt } from turn.allocation.Registry;
+import { ipOf, portOf } from turn.stun.Stun;
+
+/* What a TURN listener is sent: STUN or ChannelData. A stream frames both with frameLength, and
+ * a datagram holds one whole, its ChannelData unpadded. */
+export enum Packet { Stun(value: MessageResult); Channel(value: ChannelData); Classic(raw: Bytes); }
+
+/* RAW as a Packet. A packet with no magic cookie is an RFC 3489 one when CLASSIC, which only a
+ * plain UDP listener of a server that is asked to says. */
+export let decoder = fn(classic: Bool): (Bytes) -> Packet {
+  fn(raw: Bytes): Packet {
+    match (decodeChannelData(raw)) {
+      null => match (decodeMessage(raw)) {
+        Malformed => classic ? Packet.Classic(raw) : Packet.Stun(MessageResult.Malformed),
+        found => Packet.Stun(found),
+      },
+      data => Packet.Channel(data),
+    }
+  }
+};
+
+/* Sends DATA to TO from SOURCE, an endpoint of this server, through the listener that serves it;
+ * a datagram with none to send it, or that cannot be sent, is lost. */
+export let via = fn(registry: Registry, data: Bytes, source: Address, to: Address) {
+  match (senderAt(registry, source)) {
+    Server(process) => process.send(Outgoing.Send(data, Ip.format(ipOf(to)), portOf(to))),
+    Nobody => null,
+  };
+};
+
+// Whether a request is allowed, with the login it was checked with, or refused, with the reply.
+export enum Checked { Denied(reply: Bytes); Granted(login: ?Login); }
+
+/* Checks MESSAGE, from a client at IP, against AUTH when there is one, as the credentials of
+ * KNOWN, the login its allocation began with, if any, allow. */
+export let checked = fn(auth: ?Auth, message: Message, ip: Bytes, ?known: Login): Checked {
+  if (let is Auth as checker = auth) {
+    match (authenticate(checker, message, ip, Date.now().time / 1000, match (known) { null => null, given => given.credentials })) {
+      Refused(reply) => Checked.Denied(reply),
+      Allowed(credentials, integrity) => Checked.Granted({ credentials, integrity }),
+    }
+  } else {
+    Checked.Granted(null)
+  }
+};
+
+// Whether METHOD is one a client's allocation answers.
+export let served = fn(method: Method): Bool {
+  match (method) { Allocate => true, Refresh => true, CreatePerm => true, ChannelBind => true, Connect => true, _ => false }
+};
+
+// Whether PACKET is a STUN request.
+export let isRequest = fn(packet: Packet): Bool {
+  match (packet) { Stun(Message(message)) => message.header.class == Class.Request, _ => false }
+};
+
+/* The request limit CONFIG sets, which counts STUN requests alone, so that relayed media and
+ * what answers a request are never throttled. */
+export let limitOf = fn(config: Config): ?Limit<Packet> {
+  if (let is RateLimit as set = config.rateLimit) {
+    let limit: Limit<Packet> = { window: set.window, max: set.max, counts: isRequest };
+    limit
+  } else { null }
+};
+
+// A question for a shared limiter: whether a request from IP is allowed.
+enum _Ask { Allows(ip: Bytes, reply: Reply<Bool>); }
+
+/* One request limit shared by every process that serves a listener, so that an IP's budget is
+ * the same however its datagrams are spread across them. */
+export typedef Shared = { let process: Process<_Ask>; };
+
+/* Starts a shared limiter for SET, which counts every request it is asked about; the caller owns
+ * it, so it ends with the caller. */
+export let share = fn(set: RateLimit): Shared {
+  {
+    process: Process.spawn<_Ask>(fn(inbox: Inbox<_Ask>) {
+      let every: Limit<Bytes> = { window: set.window, max: set.max, counts: fn(_: Bytes): Bool { true } };
+      let limiter = new Limiter<Bytes>(every);
+
+      while (true) {
+        match (inbox.receive()) { Allows(ip, reply) => reply.send(limiter.allows(ip, ip)) };
+      }
+    }),
+  }
+};
+
+// Whether SHARED allows a request from IP: unless IP is over its budget.
+export let allows = fn(shared: Shared, ip: Bytes): Bool {
+  Process.call(shared.process, fn(reply: Reply<Bool>): _Ask { _Ask.Allows(ip, reply) })
+};

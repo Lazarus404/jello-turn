@@ -1,0 +1,378 @@
+package turn.allocation;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.net.Tcp as Tcp;
+import type { Stream } from std.net.Tcp;
+import std.net.Udp as Udp;
+import type { Datagram, Socket } from std.net.Udp;
+import type { Config } from turn.Config;
+import { parse, Transport } from turn.Config;
+import type { Login } from turn.stun.Auth;
+import { start as startAuth } from turn.stun.Auth;
+import type { Allocation } from turn.allocation.Allocate;
+import { check, open, reallocate, refresh, refuse, teardown, termsOf } from turn.allocation.Allocate;
+import { start } from turn.allocation.Registry;
+import { listen } from turn.listen.Listen;
+import std.concurrent.Process as Process;
+import std.crypto.Random as Random;
+import std.sys.Date as Date;
+import type { Registry } from turn.allocation.Registry;
+import type { Identity } from turn.stun.Stun;
+import { client as peer, codeOf, decoded, identity, login, nonceOf, readMessage, relayedOf, start as serve } from turn.support.Client;
+import {
+  Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, frameLength, IntegrityKind, longTermKey, Message, Method,
+  VerifyResult,
+} from packet.Stun;
+import type { Peer } from quiver.Sockets;
+
+let tid = Bytes.fromHex("b7e7a701bc34d686fa87dfae");
+let other = Bytes.fromHex("b7e7a701bc34d686fa87dfaf");
+
+let _config = fn(extra: Bytes): Config { parse("relay_port_min: 51000\nrelay_port_max: 51019\n" + extra) };
+
+let _encoded = fn(id: Bytes, method: Method, attrs: Array<Attr>, ?key: Bytes): Bytes {
+  encodeMessage({ method, class: Class.Request, length: 0, tid: id, rest: "", classicCookie: null }, attrs, key) as Bytes
+};
+
+let _request = fn(method: Method, id: Bytes, attrs: Array<DecodedAttr>): Message {
+  decoded(_encoded(id, method, attrs.map(fn(value: DecodedAttr): Attr { encodeAttribute(value, id) })))
+};
+
+let _udp = [DecodedAttr.RequestedTransport(17)];
+
+/* The reply to an Allocate from AT, and the allocation it leaves: a retransmit or 437 on CURRENT,
+ * else checked and opened as a session and its allocation's process do. */
+let _allocate = fn(message: Message, at: Peer, config: Config, identity: Identity, registry: Registry, ?login: Login,
+  ?current: Allocation): Tuple<Bytes, ?Allocation> {
+  if (let is Allocation as existing = current) { return (reallocate(existing, message, login), existing); };
+  let terms = termsOf(config);
+
+  match (check(message, at, terms, identity, false, login)) {
+    Refused(reply) => (reply, null),
+    Accepted(plan) => open(message, at, plan, terms, identity, registry, Random.bytes(8), false, login),
+  }
+};
+
+// The reply to a Refresh, 437 without CURRENT, and the allocation it leaves, torn down if deleted.
+let _refresh = fn(message: Message, identity: Identity, ?login: Login, ?current: Allocation): Tuple<Bytes, ?Allocation> {
+  let allocation = match (current) { null => { return (refuse(message, 437, "Allocation Mismatch", identity, login), null); }, value => value };
+  let (reply, alive) = refresh(allocation, message, login);
+  if (!alive) { teardown(allocation); };
+  (reply, alive ? allocation : null)
+};
+
+let _reply = fn(result: Tuple<Bytes, ?Allocation>): Message { decoded(result.0) };
+
+let _kept = fn(result: Tuple<Bytes, ?Allocation>): ?Allocation { result.1 };
+
+let _lifetime = fn(message: Message): I64 {
+  match (message.first(fn(value: DecodedAttr): Bool { if (let Lifetime(_) = value) { true } else { false } })) {
+    Lifetime(value) => value,
+    _ => -1,
+  }
+};
+
+let _mapped = fn(message: Message): ?Address {
+  match (message.first(fn(value: DecodedAttr): Bool { if (let XorMappedAddress(_) = value) { true } else { false } })) {
+    XorMappedAddress(value) => value,
+    _ => null,
+  }
+};
+
+let _alternate = fn(message: Message): ?Address {
+  match (message.first(fn(value: DecodedAttr): Bool { if (let AlternateServer(_) = value) { true } else { false } })) {
+    AlternateServer(value) => value,
+    _ => null,
+  }
+};
+
+let _signed = fn(t: Test, message: Message) { T.equal(t, message.verify("key"), VerifyResult.Verified(IntegrityKind.Sha1, true)); };
+
+let _allocated = fn(t: Test, config: Config, registry: Registry): Allocation {
+  let result = _allocate(_request(Method.Allocate, tid, _udp), peer, config, identity, registry, login);
+  T.equal(t, _reply(result).header.class, Class.Success);
+  _kept(result) as Allocation
+};
+
+let testAllocate = fn(t: Test) {
+  let config = _config("allocation_lifetime: 60\n");
+  let request = _request(Method.Allocate, tid, [DecodedAttr.RequestedTransport(17), DecodedAttr.Lifetime(1000)]);
+  let result = _allocate(request, peer, config, identity, start(0), login);
+  let response = _reply(result);
+  let allocation = _kept(result) as Allocation;
+  T.equal(t, response.header.class, Class.Success);
+  _signed(t, response);
+  T.equal(t, _lifetime(response), 600);
+  T.equal(t, _mapped(response), Address.V4(50000, peer.ip));
+  T.equal(t, relayedOf(response), allocation.relays[0].address);
+
+  match (allocation.relays[0].address) {
+    V4(port, ip) => {
+      T.isTrue(t, port >= 51000 && port <= 51019);
+      T.equal(t, ip, peer.ip);
+    },
+    V6(_, _) => { throw "relay family"; },
+  };
+
+  let replay = _allocate(request, peer, config, identity, allocation.registry, login, allocation);
+  T.equal(t, replay.0, allocation.allocateReply);
+  T.equal(t, _kept(replay) as Allocation, allocation);
+
+  let mismatch = _allocate(_request(Method.Allocate, other, []), peer, config, identity, allocation.registry, login, allocation);
+  T.equal(t, codeOf(_reply(mismatch)), 437);
+  _signed(t, _reply(mismatch));
+  T.equal(t, _kept(mismatch) as Allocation, allocation);
+  teardown(allocation);
+  null
+};
+
+let testLifetime = fn(t: Test) {
+  let config = _config("allocation_lifetime: 60\n");
+  let allocation = _allocated(t, config, start(0));
+  T.equal(t, _lifetime(decoded(allocation.allocateReply)), 60);
+
+  for ((asked, given) in [(100, 100), (5, 60), (1000, 600)]) {
+    let response = _reply(_refresh(_request(Method.Refresh, other, [DecodedAttr.Lifetime(asked)]), identity, login, allocation));
+    _signed(t, response);
+    T.equal(t, _lifetime(response), given);
+  }
+  let family = _refresh(_request(Method.Refresh, other, [DecodedAttr.RequestedAddressFamily(2)]), identity, login, allocation);
+  T.equal(t, codeOf(_reply(family)), 443);
+  T.isTrue(t, _kept(family) != null);
+  let deleted = _refresh(_request(Method.Refresh, other, [DecodedAttr.Lifetime(0)]), identity, login, allocation);
+  T.equal(t, _lifetime(_reply(deleted)), 0);
+  T.isNull(t, _kept(deleted));
+  null
+};
+
+let testAllocateErrors = fn(t: Test) {
+  let config = _config("");
+  let registry = start(0);
+  let missing = _allocate(_request(Method.Allocate, tid, []), peer, config, identity, registry, login);
+  let tcp = _allocate(_request(Method.Allocate, tid, [DecodedAttr.RequestedTransport(6)]), peer, config, identity, registry, login);
+  let v6: Peer = { ...peer, localIp: Bytes.fromHex("00000000000000000000000000000001") };
+  let family = _allocate(_request(Method.Allocate, tid, _udp), v6, config, identity, registry, login);
+  let absent = _refresh(_request(Method.Refresh, tid, []), identity, login);
+
+  for ((result, code) in [(missing, 400), (tcp, 442), (family, 440), (absent, 437)]) {
+    let response = _reply(result);
+    T.equal(t, codeOf(response), code);
+    _signed(t, response);
+    T.isNull(t, _kept(result));
+  }
+  null
+};
+
+let _unknownOf = fn(message: Message): ?DecodedAttr {
+  message.first(fn(value: DecodedAttr): Bool { if (let UnknownAttributes(_) = value) { true } else { false } })
+};
+
+let testRefusedAttributes = fn(t: Test) {
+  let config = _config("");
+  let registry = start(0);
+  let unknown = DecodedAttr.Value(Attr.Unknown(0x1234, "\x00\x00\x00\x00"));
+
+  for ((attr, id) in [(unknown, 0x1234)]) {
+    let result = _allocate(_request(Method.Allocate, tid, [DecodedAttr.RequestedTransport(17), attr]), peer, config, identity, registry, login);
+    let response = _reply(result);
+    T.equal(t, codeOf(response), 420);
+    T.equal(t, _unknownOf(response), DecodedAttr.UnknownAttributes([id]));
+    _signed(t, response);
+    T.isNull(t, _kept(result));
+  }
+  let v6 = _allocate(_request(Method.Allocate, tid, [DecodedAttr.RequestedTransport(17), DecodedAttr.RequestedAddressFamily(2)]), peer,
+    config, identity, registry, login);
+  T.equal(t, codeOf(_reply(v6)), 440);
+  let v4 = _allocate(_request(Method.Allocate, tid, [DecodedAttr.RequestedTransport(17), DecodedAttr.RequestedAddressFamily(1)]), peer,
+    config, identity, registry, login);
+  let allocation = _kept(v4) as Allocation;
+
+  let refused = _refresh(_request(Method.Refresh, other, [DecodedAttr.Lifetime(0), unknown]), identity, login, allocation);
+  T.equal(t, codeOf(_reply(refused)), 420);
+  T.equal(t, _kept(refused) as Allocation, allocation);
+  teardown(allocation);
+  null
+};
+
+let testQuota = fn(t: Test) {
+  let config = _config("");
+  let registry = start(1);
+  let allocation = _allocated(t, config, registry);
+  let again = _request(Method.Allocate, other, _udp);
+  T.equal(t, codeOf(_reply(_allocate(again, peer, config, identity, registry, login))), 486);
+
+  _refresh(_request(Method.Refresh, other, [DecodedAttr.Lifetime(0)]), identity, login, allocation);
+  let freed = _allocate(again, peer, config, identity, registry, login);
+  T.equal(t, _reply(freed).header.class, Class.Success);
+  teardown(_kept(freed) as Allocation);
+  null
+};
+
+let testCapacity = fn(t: Test) {
+  let held = Udp.bind("0.0.0.0", 51040);
+  let oneOf = "relay_port_min: 51040\nrelay_port_max: 51040\n";
+  let full = parse(oneOf);
+  let registry = start(1);
+  let refused = _allocate(_request(Method.Allocate, tid, _udp), peer, full, identity, registry, login);
+  T.equal(t, codeOf(_reply(refused)), 508);
+  _signed(t, _reply(refused));
+
+  let redirect = parse(oneOf + "alternate_server:\n  host: 192.0.2.20\n  port: 3479\n");
+  let moved = _reply(_allocate(_request(Method.Allocate, tid, _udp), peer, redirect, identity, registry, login));
+  T.equal(t, codeOf(moved), 300);
+  T.equal(t, _alternate(moved), Address.V4(3479, Bytes.fromHex("c0000214")));
+  held.close();
+
+  // Neither refusal kept the quota's one place.
+  let allocation = _allocated(t, full, registry);
+  teardown(allocation);
+  null
+};
+
+let testAnonymous = fn(t: Test) {
+  let config = _config("");
+  let registry = start(1);
+  let first = _allocate(_request(Method.Allocate, tid, _udp), peer, config, identity, registry);
+  let second = _allocate(_request(Method.Allocate, tid, _udp), peer, config, identity, registry);
+
+  for (result in [first, second]) {
+    let response = _reply(result);
+    T.equal(t, response.header.class, Class.Success);
+    T.equal(t, response.verify("key"), VerifyResult.Verified(IntegrityKind.None, true));
+    teardown(_kept(result) as Allocation);
+  }
+  null
+};
+
+// Sends REQUEST from SOCKET to the server on PORT and gives its reply.
+let _exchange = fn(socket: Socket, port: I32, request: Bytes): Message {
+  socket.sendToHost(request, "127.0.0.1", port);
+  decoded((socket.receiveWithin(2048, 2000) as Datagram).data)
+};
+
+// An Allocate asking for a UDP relay, with ID as its transaction.
+let _udpAllocate = fn(id: Bytes): Bytes { _encoded(id, Method.Allocate, [encodeAttribute(DecodedAttr.RequestedTransport(17), "")]) };
+
+let testLoopback = fn(t: Test) {
+  let transport = encodeAttribute(DecodedAttr.RequestedTransport(17), "");
+  let open = serve(Transport.Udp, "127.0.0.1");
+  let client = Udp.bind("127.0.0.1", 0);
+  let allocated = _exchange(client, open.port, _udpAllocate(tid));
+  T.equal(t, allocated.header.class, Class.Success);
+  T.equal(t, _mapped(allocated), Address.V4(client.port(), Bytes.fromHex("7f000001")));
+  T.equal(t, _exchange(client, open.port, _udpAllocate(tid)).raw, allocated.raw);
+  T.equal(t, codeOf(_exchange(client, open.port, _udpAllocate(other))), 437);
+  let zero = encodeAttribute(DecodedAttr.Lifetime(0), "");
+  T.equal(t, _lifetime(_exchange(client, open.port, _encoded(other, Method.Refresh, [zero]))), 0);
+  T.equal(t, codeOf(_exchange(client, open.port, _encoded(tid, Method.Refresh, []))), 437);
+  let target = encodeAttribute(DecodedAttr.XorPeerAddress(Address.V4(6000, Bytes.fromHex("0a000001"))), tid);
+  let channel = encodeAttribute(DecodedAttr.ChannelNumber(0x4000), tid);
+  T.equal(t, codeOf(_exchange(client, open.port, _encoded(tid, Method.CreatePerm, [target]))), 437);
+  T.equal(t, codeOf(_exchange(client, open.port, _encoded(tid, Method.ChannelBind, [channel, target]))), 437);
+  open.stop();
+
+  let auth = startAuth("example.org", [{ name: "alice", password: "secret" }], "", identity);
+  let secured = serve(Transport.Udp, "127.0.0.1", auth);
+  let challenge = _exchange(client, secured.port, _udpAllocate(tid));
+  T.equal(t, codeOf(challenge), 401);
+
+  let nonce = nonceOf(challenge);
+  let key = longTermKey("alice", "example.org", "secret") as Bytes;
+  let credentials = [Attr.Username("alice"), Attr.Realm("example.org"), Attr.Nonce(nonce)];
+  let granted = _exchange(client, secured.port, _encoded(other, Method.Allocate, [transport].appendFrom(credentials, 0), key));
+  T.equal(t, granted.header.class, Class.Success);
+  T.equal(t, granted.verify(key), VerifyResult.Verified(IntegrityKind.Sha1, true));
+  let bob = [Attr.Username("bob"), Attr.Realm("example.org"), Attr.Nonce(nonce)];
+  T.equal(t, codeOf(_exchange(client, secured.port, _encoded(tid, Method.Refresh, bob, key))), 441);
+  let deleted = _exchange(client, secured.port, _encoded(tid, Method.Refresh, [zero].appendFrom(credentials, 0), key));
+  T.equal(t, _lifetime(deleted), 0);
+  T.equal(t, deleted.verify(key), VerifyResult.Verified(IntegrityKind.Sha1, true));
+
+  for (method in [Method.CreatePerm, Method.ChannelBind]) {
+    let orphan = _exchange(client, secured.port, _encoded(other, method, [channel, target].appendFrom(credentials, 0), key));
+    T.equal(t, codeOf(orphan), 437);
+    T.equal(t, orphan.verify(key), VerifyResult.Verified(IntegrityKind.Sha1, true));
+  }
+  secured.stop();
+  client.close();
+  null
+};
+
+// Sends REQUEST on STREAM and gives the reply.
+let _ask = fn(stream: Stream, request: Bytes): Message {
+  stream.write(request);
+  decoded(readMessage(stream, 2000))
+};
+
+// A signed Allocate on STREAM as alice, after the challenge that gives its nonce.
+let _signedAllocate = fn(stream: Stream): Message {
+  let nonce = nonceOf(_ask(stream, _udpAllocate(tid)));
+  let attrs = [encodeAttribute(DecodedAttr.RequestedTransport(17), ""), Attr.Username("alice"), Attr.Realm("example.org"),
+    Attr.Nonce(nonce)];
+  _ask(stream, _encoded(other, Method.Allocate, attrs, longTermKey("alice", "example.org", "secret") as Bytes))
+};
+
+/* An allocation lives as long as its session: closing its TCP connection frees its place in the
+ * quota for the next, and stopping the server frees its relay port. */
+let testSessionEnd = fn(t: Test) {
+  let auth = startAuth("example.org", [{ name: "alice", password: "secret" }], "", identity);
+  let config = parse("relay_port_min: 51030\nrelay_port_max: 51031\n");
+  let open = listen({ transport: Transport.Tcp, secure: false, host: "127.0.0.1", port: 0 }, config, identity, auth, start(1), null);
+  let first = Tcp.connect("127.0.0.1", open.port);
+  T.equal(t, _signedAllocate(first).header.class, Class.Success);
+  let second = Tcp.connect("127.0.0.1", open.port);
+  T.equal(t, codeOf(_signedAllocate(second)), 486);
+  first.close();
+  Process.sleep(100);
+  let third = Tcp.connect("127.0.0.1", open.port);
+  T.equal(t, _signedAllocate(third).header.class, Class.Success);
+  T.equal(t, open.stop(), true);
+  Process.sleep(100);
+  let freed = [Udp.bind("0.0.0.0", 51030), Udp.bind("0.0.0.0", 51031)];
+  for (socket in freed) { socket.close(); }
+  second.close();
+  third.close();
+  null
+};
+
+/* An allocation lives as long as its client's Refreshes say, then expires, and its relay port is
+ * free again. */
+let testExpiry = fn(t: Test) {
+  let config = parse("allocation_lifetime: 1\nrelay_port_min: 51032\nrelay_port_max: 51032\n");
+  let open = listen({ transport: Transport.Udp, secure: false, host: "127.0.0.1", port: 0 }, config, identity, null, start(0), null);
+  let client = Udp.bind("127.0.0.1", 0);
+  let allocated = _exchange(client, open.port, _udpAllocate(tid));
+  T.equal(t, _lifetime(allocated), 1);
+  Process.sleep(500);
+  let longer = _exchange(client, open.port, _encoded(other, Method.Refresh, [encodeAttribute(DecodedAttr.Lifetime(3), "")]));
+  T.equal(t, _lifetime(longer), 3);
+  Process.sleep(1500);
+  T.equal(t, _lifetime(_exchange(client, open.port, _encoded(tid, Method.Refresh, []))), 1);
+  Process.sleep(2000);
+  T.equal(t, codeOf(_exchange(client, open.port, _encoded(other, Method.Refresh, []))), 437);
+  let freed = Udp.bind("0.0.0.0", 51032);
+  freed.close();
+  open.stop();
+  client.close();
+  null
+};
+
+/* An allocation made with credentials that expire is not given longer than they have left, nor
+ * can a Refresh give it longer; credentials that have expired give none. */
+let testExpires = fn(t: Test) {
+  let config = _config("allocation_lifetime: 60\n");
+
+  let until = fn(seconds: I64): Login {
+    { credentials: { username: "kid", key: "key", expires: Date.now().time / 1000 + seconds }, integrity: login.integrity }
+  };
+  let made = _allocate(_request(Method.Allocate, tid, _udp), peer, config, identity, start(0), until(20));
+  T.isTrue(t, _lifetime(_reply(made)) <= 20 && _lifetime(_reply(made)) >= 18);
+  let allocation = _kept(made) as Allocation;
+  let longer = _reply(_refresh(_request(Method.Refresh, other, [DecodedAttr.Lifetime(300)]), identity, until(20), allocation));
+  T.isTrue(t, _lifetime(longer) <= 20 && _lifetime(longer) >= 18);
+  let spent = _reply(_refresh(_request(Method.Refresh, other, [DecodedAttr.Lifetime(300)]), identity, until(-5), allocation));
+  T.equal(t, _lifetime(spent), 0);
+  teardown(allocation);
+  null
+};

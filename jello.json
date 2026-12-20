@@ -9,5 +9,11 @@
   "dev_dependencies": {
     "degust": "0.1.0"
   },
-  "package_paths": ["../jello-jdlls", ".."]
+  "release": {
+    "assets": [
+      "README.md",
+      "config.example.yaml"
+    ],
+    "archive": "tar.gz"
+  }
 }
