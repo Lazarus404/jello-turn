@@ -2,11 +2,23 @@ package turn;
 
 import type { Process, Reply } from std.concurrent.Process;
 import type { Stream } from std.net.Tcp;
+import type { Address as SocketAddress, Sender } from std.net.Udp;
 import type { Address, Message } from packet.Stun;
 import type { Login } from turn.Auth;
+import type { Table } from turn.Table;
 
-// What a client's session is sent by its allocation: DATA for the client, or that it has ended.
-export enum SessionMessage { Reply(data: Bytes); Ended; }
+/* Send-only copies of a UDP allocation's relay sockets, each with the address it is advertised
+ * at, with which the client's session relays to peers itself rather than through the allocation. */
+export typedef Relays = {
+  let senders: Array<Sender>;
+  let addresses: Array<Address>;
+};
+
+/* What a client's session is sent by its allocation: DATA for the client; that it has ended; the
+ * relays it may send through and its table, once, when it may; or its table, as changed by a
+ * request, to be taken before REPLY goes to the client, so that the client's next datagram finds
+ * it. */
+export enum SessionMessage { Reply(data: Bytes); Ended; Opened(relays: Relays, table: Table); Routes(table: Table, reply: Bytes); }
 
 /* Where the client's data is relayed: the peer bound to a channel, or a peer named outright, with
  * whether it is to go with the don't-fragment bit set. */
@@ -17,17 +29,20 @@ export enum Target { Channel(number: I32); Peer(address: Address, dontFragment: 
 export enum Bound { Taken(stream: Stream); Unknown; Wrong; }
 
 /* What an allocation is sent: a request from its client with the login it was checked with, data
- * from the client to relay with the TTL and TOS the client's datagram arrived with (each -1 when
- * it gave none, as a stream's never does), data another of this server's relays, at SOURCE, sent
- * it, a ConnectionBind from the session SESSION, of a connection that USERNAME was checked as,
+ * from the client to relay, data another of this server's relays, at SOURCE, sent it, a ConnectionBind from the session SESSION, of a connection that USERNAME was checked as,
  * for the peer connection ID, that the session of connection ID has ended, or what dialling PEER
  * for MESSAGE, a client's Connect made with LOGIN, made: the connection, or null when there is
  * none. */
 export enum Command {
   Request(message: Message, login: ?Login);
-  Relay(target: Target, data: Bytes, ttl: I32, tos: I32);
+  Relay(target: Target, data: Bytes);
   Hairpin(source: Address, data: Bytes);
   Bind(id: I32, username: ?Bytes, session: Process<SessionMessage>, reply: Reply<Bound>);
   Released(id: I32);
   Dialled(message: Message, login: ?Login, peer: Address, outcome: ?Stream);
 }
+
+/* What a plain UDP worker is sent: DATA another of this server's relays, at SOURCE, sent to its
+ * relay at TO; or that the allocation of the client at CLIENT, the SERIAL one the worker made, may
+ * have lapsed. */
+export enum Shard { Hairpin(to: Address, source: Address, data: Bytes); Lapse(client: SocketAddress, serial: I32); }

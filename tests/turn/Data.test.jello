@@ -16,6 +16,7 @@ import type { Registry } from turn.Registry;
 import { bind, claim, find, free, Owner, start } from turn.Registry;
 import { start as startRelay } from turn.Relay;
 import type { Command, SessionMessage } from turn.Session;
+import { release } from turn.Routes;
 import { Target } from turn.Session;
 import type { Inbox, Process } from std.concurrent.Process;
 import { client, codeOf, ipv4, decoded, identity, login, readMessage, relayedOf } from turn.Client;
@@ -41,7 +42,7 @@ let _encoded = fn(class: Class, method: Method, attrs: Array<DecodedAttr>): Byte
  * is one. */
 let _allocation = fn(config: Config, ?registry: Registry, ?owner: Process<Command>): Allocation {
   let message = decoded(_encoded(Class.Request, Method.Allocate, [DecodedAttr.RequestedTransport(17)]));
-  open(message, client, ipv4, termsOf(config), identity, registry ?? start(0), Random.bytes(8), false, login, owner).1 as Allocation
+  open(message, client, ipv4, termsOf(config), identity, registry ?? start(0), Random.bytes(8), false, login, match (owner) { null => null, process => Owner.Allocation(process) }).1 as Allocation
 };
 
 // The reply to a METHOD request with ATTRS on ALLOCATION, which must be signed with alice's key.
@@ -68,7 +69,7 @@ let testCreatePermission = fn(t: Test) {
   Process.sleep(1100);
   T.isTrue(t, !permitted(allocation, first));
   _ask(t, allocation, config, Method.CreatePerm, [DecodedAttr.XorPeerAddress(second)]);
-  T.equal(t, allocation.permissions.keys(), [Bytes.fromHex("0a000001")]);
+  T.equal(t, allocation.table.permissions.keys(), [Bytes.fromHex("0a000001")]);
   teardown(allocation);
   null
 };
@@ -137,7 +138,7 @@ let _heard = fn(socket: Socket): ?Bytes {
 
 // Relays what a Send indication with ATTRS asks ALLOCATION to, if it asks anything.
 let _send = fn(allocation: Allocation, attrs: Array<DecodedAttr>) {
-  match (sendOf(decoded(_encoded(Class.Indication, Method.Send, attrs)), -1, -1)) { Relay(target, data, ttl, tos) => relay(allocation, target, data, ttl, tos), _ => null };
+  if (let is Tuple<Target, Bytes> as send = sendOf(decoded(_encoded(Class.Indication, Method.Send, attrs)))) { relay(allocation, send.0, send.1, -1, -1); };
 };
 
 let testDataPlane = fn(t: Test) {
@@ -199,7 +200,7 @@ let testToClient = fn(t: Test) {
   _ask(t, allocation, config, Method.CreatePerm, [DecodedAttr.XorPeerAddress(first)]);
   let indication = toClient(allocation, first, "in");
   _indicated(t, indication, first, "in");
-  allocation.permissions.set(six, Process.now() + 60000);
+  allocation.table.permissions.set(six, Process.now() + 60000);
   _indicated(t, toClient(allocation, peer, "six"), peer, "six");
   T.isTrue(t, decoded(indication).header.tid != decoded(toClient(allocation, first, "in")).header.tid);
   _ask(t, allocation, config, Method.ChannelBind, _bind(0x4000, first));
@@ -340,8 +341,8 @@ let testRelayOwner = fn(t: Test) {
   teardown(other);
 
   // A relay bound again under a newer token outlives the older token's freeing.
-  bind(registry, allocation.relays[0].address, owner, "older");
-  bind(registry, allocation.relays[0].address, owner, "newer");
+  bind(registry, allocation.relays[0].address, Owner.Allocation(owner), "older");
+  bind(registry, allocation.relays[0].address, Owner.Allocation(owner), "newer");
   free(registry, "older");
   T.isTrue(t, _owned(find(registry, allocation.relays[0].address)));
   free(registry, "newer");
@@ -365,7 +366,7 @@ let testFreeOnce = fn(t: Test) {
 // A session that takes whatever its allocation sends it, and ends once told the allocation has.
 let _quietSession = fn(): Process<SessionMessage> {
   Process.spawn<SessionMessage>(fn(inbox: Inbox<SessionMessage>) {
-    while (match (inbox.receive()) { Reply(_) => true, Ended => false }) {}
+    while (match (inbox.receive()) { Ended => false, Opened(relays, _) => { release(relays); true }, _ => true }) {}
   })
 };
 
@@ -377,7 +378,7 @@ let testEndedFirst = fn(t: Test) {
   let registry = start(1);
   let session = Process.spawn<SessionMessage>(fn(inbox: Inbox<SessionMessage>) {
     let order = "";
-    while (order.len() < 3) { order = order + match (inbox.receive()) { Reply(_) => "R", Ended => "E" }; }
+    while (order.len() < 3) { order = order + match (inbox.receive()) { Reply(_) => "R", Ended => "E", Opened(relays, _) => { release(relays); "" }, Routes(_, _) => "T" }; }
     if (order != "RER") { throw order; };
   });
   let allocation = startRelay(_allocateMessage(), client, ipv4, termsOf(_config("")), identity, registry, false, session, login);

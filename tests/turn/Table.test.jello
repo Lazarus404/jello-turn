@@ -1,0 +1,49 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import { HashMap } from std.core.HashMap;
+import { Address } from packet.Stun;
+import type { Table } from turn.Table;
+import { bind, boundTo, channelFor, grant, permits } from turn.Table;
+
+let now = 1000 as I64;
+let peer4 = Address.V4(9000, Bytes.fromHex("c6336401"));
+let peer6 = Address.V6(9000, Bytes.fromHex("20010db8000000000000000000000099"));
+
+let _empty = fn(): Table {
+  { permissions: new HashMap<Bytes, I64>(), channels: new HashMap<I32, Tuple<Address, I64>>(), peers: new HashMap<Address, I32>() }
+};
+
+// A permission lasts until it lapses, and granting another drops those that have, and only those.
+let testGrant = fn(t: Test) {
+  let table = _empty();
+  grant(table, "\x01", now + 1, now);
+  grant(table, "\x02", now + 5, now);
+  T.isTrue(t, permits(table, "\x01", now));
+  T.isTrue(t, !permits(table, "\x01", now + 1));
+  T.equal(t, table.permissions.size(), 2);
+  grant(table, "\x03", now + 9, now + 1);
+  T.equal(t, table.permissions.size(), 2);
+  T.isTrue(t, permits(table, "\x02", now + 1));
+  null
+};
+
+/* A channel and its peer are bound to each other until the binding lapses, and neither can be
+ * bound to another meanwhile; a lapsed binding is dropped with its mirror by the next bind. */
+let testBind = fn(t: Test) {
+  let table = _empty();
+  T.isTrue(t, bind(table, 0x4000, peer4, now + 1, now));
+  T.equal(t, boundTo(table, 0x4000, now), peer4);
+  T.equal(t, channelFor(table, peer4, now), 0x4000);
+  T.isNull(t, channelFor(table, peer6, now));
+  T.isTrue(t, !bind(table, 0x4000, peer6, now + 1, now));
+  T.isTrue(t, !bind(table, 0x4001, peer4, now + 1, now));
+  T.isTrue(t, bind(table, 0x4000, peer4, now + 2, now));
+  T.isNull(t, boundTo(table, 0x4000, now + 2));
+  T.isNull(t, channelFor(table, peer4, now + 2));
+  T.isTrue(t, bind(table, 0x4001, peer6, now + 9, now + 2));
+  T.equal(t, table.channels.keys(), [0x4001]);
+  T.equal(t, table.peers.keys(), [peer6]);
+  null
+};

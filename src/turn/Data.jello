@@ -3,15 +3,16 @@ package turn;
 import std.crypto.Random as Random;
 import type { Address, DecodedAttr, Message } from packet.Stun;
 import { Attr, Class, encodeAttribute, encodeChannelData, encodeMessage, isChannel, Method } from packet.Stun;
-import std.net.Ip as Ip;
 import std.concurrent.Process as Process;
 import type { Login } from turn.Auth;
-import type { Allocation, Relay, Terms } from turn.Allocate;
+import type { Allocation, Terms } from turn.Allocate;
 import { after, asksDontFragment, isTcp, isV6, refuse, refuseUnknown, relayAddress, relayIn, succeed } from turn.Allocate;
-import { find, Owner } from turn.Registry;
-import { Command, Target } from turn.Session;
+import { find, handOver, Owner } from turn.Registry;
+import { local, plan, socketAddress } from turn.Routes;
+import { bind, boundTo, channelFor, grant, permits } from turn.Table;
+import { Target } from turn.Session;
 import type { Identity } from turn.Stun;
-import { ANY_V4, ANY_V6, ipOf, portOf } from turn.Stun;
+import { ANY_V4, ANY_V6, ipOf } from turn.Stun;
 
 // The XOR-PEER-ADDRESS values MESSAGE carries, in order.
 export let peersOf = fn(message: Message): Array<Address> {
@@ -31,54 +32,22 @@ let _channel = fn(message: Message): ?I32 {
 /* Lets PEER's IP, whatever its port, exchange data with ALLOCATION for a permission's lifetime,
  * dropping the permissions that have lapsed. */
 export let permit = fn(allocation: Allocation, peer: Address) {
-  let now = Process.now();
-
-  for (ip in allocation.permissions.keys()) {
-    if ((allocation.permissions.get(ip) ?? 0) <= now) { allocation.permissions.remove(ip); };
-  }
-  allocation.permissions.set(ipOf(peer), after(allocation.terms.permissionLifetime));
+  grant(allocation.table, ipOf(peer), after(allocation.terms.permissionLifetime), Process.now());
 };
 
 // Whether PEER's IP has a permission on ALLOCATION that has not lapsed.
-export let permitted = fn(allocation: Allocation, peer: Address): Bool {
-  let ip = ipOf(peer);
-
-  match (allocation.permissions.get(ip)) {
-    null => false,
-    lapses => if (lapses > Process.now()) { true } else {
-      allocation.permissions.remove(ip);
-      false
-    },
-  }
-};
+export let permitted = fn(allocation: Allocation, peer: Address): Bool { permits(allocation.table, ipOf(peer), Process.now()) };
 
 // The peer CHANNEL is bound to on ALLOCATION, or null when it is unbound or its binding lapsed.
-export let channelPeer = fn(allocation: Allocation, channel: I32): ?Address {
-  match (allocation.channels.get(channel)) {
-    null => null,
-    binding => binding.1 > Process.now() ? binding.0 : {
-      allocation.channels.remove(channel);
-      allocation.peers.remove(binding.0);
-      null
-    },
-  }
-};
+export let channelPeer = fn(allocation: Allocation, channel: I32): ?Address { boundTo(allocation.table, channel, Process.now()) };
 
 // The channel PEER is bound to on ALLOCATION, or null when it has none that has not lapsed.
-export let peerChannel = fn(allocation: Allocation, peer: Address): ?I32 {
-  match (allocation.peers.get(peer)) { null => null, channel => channelPeer(allocation, channel) == peer ? channel : null }
-};
+export let peerChannel = fn(allocation: Allocation, peer: Address): ?I32 { channelFor(allocation.table, peer, Process.now()) };
 
 /* Binds CHANNEL to PEER on ALLOCATION for a channel's lifetime, with a permission for the peer's
  * IP, unless either is bound to another; refreshes a binding of the two to each other. */
 let _bindChannel = fn(allocation: Allocation, channel: I32, peer: Address): Bool {
-  let bound = channelPeer(allocation, channel);
-  if (bound != null && bound != peer) { return false; };
-  let existing = peerChannel(allocation, peer);
-  if (existing != null && existing != channel) { return false; };
-
-  allocation.channels.set(channel, (peer, after(allocation.terms.channelLifetime)));
-  allocation.peers.set(peer, channel);
+  if (!bind(allocation.table, channel, peer, after(allocation.terms.channelLifetime), Process.now())) { return false; };
   permit(allocation, peer);
   true
 };
@@ -115,12 +84,7 @@ let _hairpin = fn(allocation: Allocation, peer: Address): Owner {
 /* Whether PEER could be another of this server's relays: a relay port at the IP of ALLOCATION's
  * relay in PEER's family. */
 let _local = fn(allocation: Allocation, peer: Address): Bool {
-  let port = portOf(peer);
-
-  match (relayIn(allocation, isV6(peer))) {
-    null => false,
-    relay => ipOf(peer) == ipOf(relay.address) && port >= allocation.terms.relayPortMin && port <= allocation.terms.relayPortMax,
-  }
+  match (relayIn(allocation, isV6(peer))) { null => false, relay => local(relay.address, peer, allocation.terms) }
 };
 
 /* Answers a CreatePermission or ChannelBind for ALLOCATION, signed as LOGIN's request was: 400 for
@@ -157,37 +121,31 @@ export let request = fn(allocation: Allocation, message: Message, ?login: Login)
   succeed(message, [], identity, login)
 };
 
-/* Hands DATA from ALLOCATION to PEER: to the allocation that owns PEER when it is another of this
- * server's relays, asking the registry again should that one have ended, else out of the relay. */
-let _deliver = fn(allocation: Allocation, peer: Address, data: Bytes) {
-  if (_local(allocation, peer)) {
-    let handOver = fn(owner: Owner): Bool {
-      match (owner) {
-        Allocation(process) => process.send(Command.Hairpin((relayIn(allocation, isV6(peer)) as Relay).address, data)),
-        Nobody => false,
-      }
-    };
+/* Hands DATA from ALLOCATION to PEER: to the allocation that owns PEER when LOCAL, as it may be
+ * another of this server's relays, asking the registry again should that one have ended, else out
+ * of the relay at AT. */
+let _deliver = fn(allocation: Allocation, at: I32, peer: Address, local: Bool, data: Bytes) {
+  let out = allocation.relays[at];
+
+  if (local) {
+    let to = fn(owner: Owner): Bool { handOver(owner, peer, out.address, data) };
 
     match (allocation.hairpins.get(peer)) {
-      null => if (handOver(_hairpin(allocation, peer))) { return; },
-      noted => if (handOver(noted) || (noted != Owner.Nobody && handOver(_hairpin(allocation, peer)))) { return; },
+      null => if (to(_hairpin(allocation, peer))) { return; },
+      noted => if (to(noted) || (noted != Owner.Nobody && to(_hairpin(allocation, peer)))) { return; },
     };
   };
-
-  if (let is Relay as out = relayIn(allocation, isV6(peer))) {
-    try { out.socket.sendToHost(data, Ip.format(ipOf(peer)), portOf(peer)); } catch (_) { null };
-  };
+  try { out.socket.sendTo(data, socketAddress(allocation.outward, peer)); } catch (_) { null };
 };
 
-/* What a Send indication asks to be relayed, as a command for the allocation: its DATA to its
- * XOR-PEER-ADDRESS, with the don't-fragment bit set if it has DONT-FRAGMENT, and with the TTL and
- * TOS its datagram arrived with; null when it lacks either. */
-export let sendOf = fn(message: Message, ttl: I32, tos: I32): ?Command {
+/* Where a Send indication asks its DATA to be relayed, and that data: to its XOR-PEER-ADDRESS,
+ * with the don't-fragment bit set if it has DONT-FRAGMENT; null when it lacks either. */
+export let sendOf = fn(message: Message): ?Tuple<Target, Bytes> {
   let peers = peersOf(message);
   let data = message.attrs.first(fn(attr: Attr): Bool { if (let Data(_) = attr) { true } else { false } });
 
   match (data) {
-    Data(value) => peers.len() > 0 ? Command.Relay(Target.Peer(peers[0], asksDontFragment(message)), value, ttl, tos) : null,
+    Data(value) => peers.len() > 0 ? (Target.Peer(peers[0], asksDontFragment(message)), value) : null,
     _ => null,
   }
 };
@@ -203,40 +161,38 @@ let _mark = fn(allocation: Allocation, on: Bool) {
   };
 };
 
-/* Gives what leaves ALLOCATION's relay facing PEER the client's TTL less one, at least 1, and its
- * TOS, when the client and PEER are in different families and the client's datagram had them, so
- * that a path of the one family keeps the other's priority and reach. Sets only what changed. */
-let _carry = fn(allocation: Allocation, peer: Address, ttl: I32, tos: I32) {
-  if (ttl < 0 || tos < 0 || (allocation.client.len() == 16) == isV6(peer)) { return; };
+/* Sets the relay at AT to HOPS and the traffic class TOS, unless HOPS is -1, setting only what
+ * changed since the last time, as a datagram across families keeps its TTL and TOS. */
+let _carry = fn(allocation: Allocation, at: I32, hops: I32, tos: I32) {
+  if (hops < 0) { return; };
+  let out = allocation.relays[at].socket;
 
-  if (let is Relay as out = relayIn(allocation, isV6(peer))) {
-    let hops = ttl > 1 ? ttl - 1 : 1;
+  if (hops != allocation.hops) {
+    out.hopLimit(hops);
+    allocation.hops = hops;
+  };
 
-    if (hops != allocation.hops) {
-      out.socket.hopLimit(hops);
-      allocation.hops = hops;
-    };
-
-    if (tos != allocation.tclass) {
-      out.socket.trafficClass(tos);
-      allocation.tclass = tos;
-    };
+  if (tos != allocation.tclass) {
+    out.trafficClass(tos);
+    allocation.tclass = tos;
   };
 };
 
-/* Relays DATA from ALLOCATION's client to TARGET's peer, silently dropping it when the channel is
- * unbound or the peer has no permission, and always on a TCP allocation. TTL and TOS are those
- * its datagram arrived with. */
+/* Relays DATA from ALLOCATION's client to TARGET's peer as plan has it, silently dropping what it
+ * drops; a TCP allocation relays nothing this way. TTL and TOS are those its datagram arrived
+ * with. */
 export let relay = fn(allocation: Allocation, target: Target, data: Bytes, ttl: I32, tos: I32) {
   if (isTcp(allocation)) { return; };
-  let (peer, dontFragment) = match (target) { Channel(number) => (channelPeer(allocation, number), false), Peer(address, flag) => (address, flag) };
 
-  if (let is Address as to = peer) {
-    if (permitted(allocation, to)) {
+  match (plan(allocation.table, allocation.addresses, allocation.client.len() == 16, target, ttl, tos, Process.now(), allocation.terms)) {
+    Send(at, peer, dontFragment, hops, local) => {
       _mark(allocation, dontFragment);
-      _carry(allocation, to, ttl, tos);
-      _deliver(allocation, to, data);
-    };
+      _carry(allocation, at, hops, tos);
+      _deliver(allocation, at, peer, local, data);
+      // Its client's session sends through copies of the relays, which must not keep the bit.
+      _mark(allocation, false);
+    },
+    Drop(_) => null,
   };
 };
 

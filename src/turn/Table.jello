@@ -1,0 +1,55 @@
+package turn;
+
+import type { HashMap } from std.core.HashMap;
+import type { Address } from packet.Stun;
+
+/* An allocation's permissions, by peer IP, and channels, by number, each with when it lapses, and
+ * PEERS mirroring the channels, mapping a peer back to its channel. Lapsed permissions are dropped
+ * by the next grant and lapsed channels by the next bind, so a read never changes a table. */
+export typedef Table = {
+  let permissions: HashMap<Bytes, I64>;
+  let channels: HashMap<I32, Tuple<Address, I64>>;
+  let peers: HashMap<Address, I32>;
+};
+
+// Whether IP has a permission in TABLE that lapses after NOW.
+export let permits = fn(table: Table, ip: Bytes, now: I64): Bool { (table.permissions.get(ip) ?? 0) > now };
+
+// The peer channel NUMBER is bound to in TABLE, when the binding lapses after NOW.
+export let boundTo = fn(table: Table, number: I32, now: I64): ?Address {
+  match (table.channels.get(number)) { null => null, binding => binding.1 > now ? binding.0 : null }
+};
+
+// The channel PEER is bound to in TABLE, when the binding lapses after NOW.
+export let channelFor = fn(table: Table, peer: Address, now: I64): ?I32 {
+  match (table.peers.get(peer)) { null => null, number => boundTo(table, number, now) == peer ? number : null }
+};
+
+// Gives IP a permission in TABLE until UNTIL, dropping those lapsed by NOW.
+export let grant = fn(table: Table, ip: Bytes, until: I64, now: I64) {
+  for (held in table.permissions.keys()) {
+    if (!permits(table, held, now)) { table.permissions.remove(held); };
+  }
+  table.permissions.set(ip, until);
+};
+
+/* Binds NUMBER to PEER in TABLE until UNTIL, dropping the channels lapsed by NOW, unless either is
+ * bound to another; refreshes a binding of the two to each other. */
+export let bind = fn(table: Table, number: I32, peer: Address, until: I64, now: I64): Bool {
+  for (held in table.channels.keys()) {
+    if (let is Tuple<Address, I64> as lapsed = table.channels.get(held)) {
+      if (lapsed.1 <= now) {
+        table.channels.remove(held);
+        if (table.peers.get(lapsed.0) == held) { table.peers.remove(lapsed.0); };
+      };
+    };
+  }
+  let bound = boundTo(table, number, now);
+  if (bound != null && bound != peer) { return false; };
+  let existing = channelFor(table, peer, now);
+  if (existing != null && existing != number) { return false; };
+
+  table.channels.set(number, (peer, until));
+  table.peers.set(peer, number);
+  true
+};

@@ -20,7 +20,7 @@ export let identity: Identity = {
 };
 
 // A client on the loopback, as a listener sees it.
-export let client: Peer = { ip: Bytes.fromHex("7f000001"), port: 50000, localIp: Bytes.fromHex("7f000001"), localPort: 3478 };
+export let client: Peer = { ip: Bytes.fromHex("7f000001"), port: 50000, localIp: Bytes.fromHex("7f000001"), localPort: 3478, direct: null };
 
 /* What an Allocate from the client is given: one IPv4 relay, advertised where the client reached
  * the server. */

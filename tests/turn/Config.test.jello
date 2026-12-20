@@ -4,7 +4,7 @@ import type { Test } from std.testing;
 import std.testing as T;
 import { parseV4, parseV6 } from std.net.Ip;
 import type { Certificates, Config, Endpoint, Listener, RateLimit } from turn.Config;
-import { Transport, fromEnv, override, parse } from turn.Config;
+import { Transport, defaultWorkers, fromEnv, override, parse } from turn.Config;
 
 let certs = "certificates:\n  cert: c.pem\n  key: k.pem\n";
 
@@ -31,7 +31,8 @@ let source = certs
   + "alternate_server: {host: 192.0.2.2, port: 3478}\n"
   + "other_ip: 192.0.2.3\n"
   + "other_port: 3479\n"
-  + "rfc3489_compat: true\n";
+  + "rfc3489_compat: true\n"
+  + "udp_readers: 4\n";
 
 let _has = fn(config: Config, transport: Transport, secure: Bool, host: Bytes, port: I32): Bool {
   config.listeners.first(fn(l: Listener): Bool {
@@ -68,6 +69,9 @@ let testParse = fn(t: Test) {
   T.equal(t, (config.alternateServer as Endpoint).host, "192.0.2.2");
   T.equal(t, config.other as Endpoint, { host: "192.0.2.3", port: 3479 });
   T.isTrue(t, config.rfc3489Compat);
+  T.equal(t, config.workers, 4);
+  T.equal(t, parse("workers: 3\n").workers, 3);
+  T.equal(t, parse("workers: 2\nudp_readers: 5\n").workers, 2);
   null
 };
 
@@ -81,6 +85,7 @@ let testDefaults = fn(t: Test) {
   T.isNull(t, config.alternateServer);
   T.isNull(t, config.other);
   T.equal(t, config.rfc3489Compat, false);
+  T.equal(t, config.workers, defaultWorkers());
   T.equal(t, parse("").listeners.len(), 4);
   T.equal(t, parse("# only a comment\n").realm, "turn");
   T.equal(t, parse("realm:\nrate_limit:\nlisteners:\n"), config);
@@ -174,6 +179,8 @@ let testRejects = fn(t: Test) {
   _throws(t, "quota: 99999999999\n", "quota must be 0 through 2147483647");
   _throws(t, "quota: many\n", "quota must be an integer");
   _throws(t, "rfc3489_compat: 1\n", "rfc3489_compat must be a boolean");
+  _throws(t, "udp_readers: 0\n", "udp_readers must be 1 through 64");
+  _throws(t, "workers: 65\n", "workers must be 1 through 64");
   _throws(t, "realm: 5\n", "realm must be a string");
   _throws(t, "relay_port_min: 60000\nrelay_port_max: 50000\n", "relay_port_min is above relay_port_max");
   _throws(t, "other_ip: 192.0.2.3\n", "other_ip and other_port go together");

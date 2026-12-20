@@ -1,0 +1,112 @@
+package turn;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.concurrent.Process as Process;
+import std.net.Udp as Udp;
+import type { Socket } from std.net.Udp;
+import { parse, Transport } from turn.Config;
+import type { Running } from turn.Listen;
+import { listen } from turn.Listen;
+import { start as startAuth } from turn.Auth;
+import type { Auth } from turn.Auth;
+import { start } from turn.Registry;
+import { codeOf, decoded, identity, nonceOf, relayedOf } from turn.Client;
+import { Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, longTermKey, Message, Method } from packet.Stun;
+
+let tid = Bytes.fromHex("c7e7a701bc34d686fa87dfae");
+let other = Bytes.fromHex("c7e7a701bc34d686fa87dfaf");
+let key = longTermKey("alice", "example.org", "secret") as Bytes;
+
+let _encoded = fn(id: Bytes, method: Method, attrs: Array<Attr>, ?signing: Bytes, ?class: Class): Bytes {
+  encodeMessage({ method, class: class ?? Class.Request, length: 0, tid: id, rest: "", classicCookie: null }, attrs, signing) as Bytes
+};
+
+// The reply to RAW, sent from SOCKET to the server at PORT on the loopback.
+let _exchange = fn(socket: Socket, port: I32, raw: Bytes): Message {
+  socket.sendToHost(raw, "127.0.0.1", port);
+  decoded(match (socket.receiveWithin(2048, 2000)) { null => null, datagram => datagram.data })
+};
+
+// A plain UDP listener on the loopback with EXTRA in its config, needing credentials with AUTH.
+let _serve = fn(extra: Bytes, ?auth: Auth): Running {
+  listen({ transport: Transport.Udp, secure: false, host: "127.0.0.1", port: 0 }, parse("relay_port_min: 51600\nrelay_port_max: 51609\n" + extra),
+    identity, auth, start(1), null)
+};
+
+let _transport = encodeAttribute(DecodedAttr.RequestedTransport(17), "");
+
+// The reply to an Allocate from SOCKET signed as alice, after the challenge that gives its nonce.
+let _signedAllocate = fn(socket: Socket, port: I32): Message {
+  let nonce = nonceOf(_exchange(socket, port, _encoded(tid, Method.Allocate, [_transport])));
+  _exchange(socket, port, _encoded(other, Method.Allocate, [_transport, Attr.Username("alice"), Attr.Realm("example.org"), Attr.Nonce(nonce)], key))
+};
+
+// A Refresh from SOCKET signed as alice for LIFETIME seconds, after the challenge that gives its nonce.
+let _signedRefresh = fn(socket: Socket, port: I32, lifetime: I32): Message {
+  let nonce = nonceOf(_exchange(socket, port, _encoded(tid, Method.Refresh, [])));
+  _exchange(socket, port, _encoded(tid, Method.Refresh,
+    [encodeAttribute(DecodedAttr.Lifetime(lifetime as I64), ""), Attr.Username("alice"), Attr.Realm("example.org"), Attr.Nonce(nonce)], key))
+};
+
+/* A worker counts each allocation against its user's quota until a Refresh deletes it or the
+ * listener stops, which frees its relay port too. */
+let testQuota = fn(t: Test) {
+  let auth = startAuth("example.org", [{ name: "alice", password: "secret" }], "", identity);
+  let open = _serve("workers: 2\n", auth);
+  let (first, second) = (Udp.bind("127.0.0.1", 0), Udp.bind("127.0.0.1", 0));
+  let relay = relayedOf(_signedAllocate(first, open.port)) as Address;
+  T.equal(t, codeOf(_signedAllocate(second, open.port)), 486);
+  T.equal(t, _signedRefresh(first, open.port, 0).header.class, Class.Success);
+  T.equal(t, _signedAllocate(second, open.port).header.class, Class.Success);
+  T.equal(t, open.stop(), true);
+  Process.sleep(200);
+  let freed = Udp.bind("0.0.0.0", match (relay) { V4(port, _) => port, V6(port, _) => port });
+  freed.close();
+  first.close();
+  second.close();
+  null
+};
+
+// A Refresh that shortens an allocation's lifetime has it lapse that much sooner.
+let testShortened = fn(t: Test) {
+  let open = _serve("allocation_lifetime: 1\n");
+  let client = Udp.bind("127.0.0.1", 0);
+  T.equal(t, _exchange(client, open.port, _encoded(tid, Method.Allocate, [_transport, encodeAttribute(DecodedAttr.Lifetime(5), "")])).header.class,
+    Class.Success);
+  T.equal(t, _exchange(client, open.port, _encoded(other, Method.Refresh, [encodeAttribute(DecodedAttr.Lifetime(1), "")])).header.class,
+    Class.Success);
+  Process.sleep(1500);
+  T.equal(t, codeOf(_exchange(client, open.port, _encoded(tid, Method.Refresh, []))), 437);
+  open.stop();
+  client.close();
+  null
+};
+
+/* A burst from a client larger than a worker takes from one socket at a time is relayed whole,
+ * and the worker answers another client meanwhile. */
+let testBurst = fn(t: Test) {
+  let open = _serve("");
+  let client = Udp.bind("127.0.0.1", 0);
+  let peer = Udp.bind("127.0.0.1", 0);
+  let target = Address.V4(peer.port(), Bytes.fromHex("7f000001"));
+  T.equal(t, _exchange(client, open.port, _encoded(tid, Method.Allocate, [_transport])).header.class, Class.Success);
+  T.equal(t, _exchange(client, open.port, _encoded(tid, Method.CreatePerm, [encodeAttribute(DecodedAttr.XorPeerAddress(target), tid)])).header.class,
+    Class.Success);
+  let send = _encoded(tid, Method.Send, [encodeAttribute(DecodedAttr.XorPeerAddress(target), tid), Attr.Data("x")], null, Class.Indication);
+  let count = 200;
+  let sent = 0;
+  while (sent < count) {
+    client.sendToHost(send, "127.0.0.1", open.port);
+    sent++;
+  }
+  let heard = 0;
+  while (peer.receiveWithin(2048, 1000) != null) { heard++; }
+  T.equal(t, heard, count);
+
+  let bystander = Udp.bind("127.0.0.1", 0);
+  T.equal(t, _exchange(bystander, open.port, _encoded(tid, Method.Binding, [])).header.class, Class.Success);
+  open.stop();
+  for (socket in [client, peer, bystander]) { socket.close(); }
+  null
+};

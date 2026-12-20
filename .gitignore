@@ -2,3 +2,4 @@
 
 *.jlo
 .DS_Store
+/tmp

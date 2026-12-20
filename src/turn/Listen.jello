@@ -5,31 +5,37 @@ import type { Exit, Process, Reply } from std.concurrent.Process;
 import type { Stream } from std.net.Tcp;
 import type { Config as DtlsConfig } from std.net.Dtls;
 import type { Config as TlsConfig } from std.net.Tls;
-import type { Arrival, Peer, Server, Service, Session } from quiver.Sockets;
+import type { Peer, Server, Service, Session } from quiver.Sockets;
 import { Action } from quiver.Sockets;
 import { serveDtls } from quiver.Dtls;
 import { serveTcp } from quiver.Tcp;
-import { Outgoing, serveUdp } from quiver.Udp;
+import type { Outgoing } from quiver.Udp;
 import { whole } from quiver.Framer;
-import type { Address, ChannelData } from packet.Stun;
-import { Class, decodeChannelData, decodeMessage, frameLength, Message, MessageResult, Method } from packet.Stun;
+import type { Address } from packet.Stun;
+import { Class, frameLength, Message, Method } from packet.Stun;
 import type { Config, Listener } from turn.Config;
 import { Transport } from turn.Config;
-import type { Auth, Credentials, Login } from turn.Auth;
-import { authenticate, Verdict } from turn.Auth;
-import std.sys.Date as Date;
+import type { Auth, Login } from turn.Auth;
 import std.net.Ip as Ip;
 import type { Dual, Identity } from turn.Stun;
-import { Answer, binding, toAddress, ipOf, portOf, classic as classicReply, reply } from turn.Stun;
+import { Answer, binding, toAddress, reply } from turn.Stun;
 import type { Terms } from turn.Allocate;
 import { check, Check, refuse, succeed, termsOf, usernameOf } from turn.Allocate;
 import type { Registry } from turn.Registry;
-import { Owner, resolve, senderAt, serve } from turn.Registry;
+import { Owner, resolve, serve } from turn.Registry;
 import { connectionOf, join } from turn.Streams;
 import { sendOf } from turn.Data;
 import { start } from turn.Relay;
-import type { SessionMessage } from turn.Session;
+import type { Relays, SessionMessage } from turn.Session;
+import type { Table } from turn.Table;
+import { direct, plan, release, socketAddress } from turn.Routes;
+import type { Address as SocketAddress } from std.net.Udp;
+import { HashMap } from std.core.HashMap;
 import { Bound, Command, Target } from turn.Session;
+import type { Packet } from turn.Front;
+import { checked, decoder, limitOf, served } from turn.Front;
+import type { Context } from turn.Worker;
+import { serveWorkers } from turn.Worker;
 
 // The TLS and DTLS configs every secure listener shares.
 export typedef Secure = {
@@ -47,65 +53,34 @@ export typedef Running = {
   let reconfigure: (Secure) -> Bool;
 };
 
-/* What a TURN listener is sent: STUN or ChannelData. A stream frames both with frameLength, and
- * a datagram holds one whole, its ChannelData unpadded. */
-enum Packet { Stun(value: MessageResult); Channel(value: ChannelData); Classic(raw: Bytes); }
-
-/* RAW as a Packet. A packet with no magic cookie is an RFC 3489 one when CLASSIC, which only a
- * plain UDP listener of a server that is asked to says. */
-let _decoder = fn(classic: Bool): (Bytes) -> Packet {
-  fn(raw: Bytes): Packet {
-    match (decodeChannelData(raw)) {
-      null => match (decodeMessage(raw)) {
-        Malformed => classic ? Packet.Classic(raw) : Packet.Stun(MessageResult.Malformed),
-        found => Packet.Stun(found),
-      },
-      data => Packet.Channel(data),
-    }
-  }
+/* How a client's session relays to its allocation's peers itself: through copies of the relays,
+ * by the allocation's table as last sent, with the socket address built for each peer it sends to
+ * kept by peer. */
+typedef Fast = {
+  let relays: Relays;
+  let table: Table;
+  let addresses: HashMap<Address, SocketAddress>;
 };
 
-/* Sends DATA to TO from SOURCE, an endpoint of this server, through the listener that serves it;
- * a datagram with none to send it, or that cannot be sent, is lost. */
-let _via = fn(registry: Registry, data: Bytes, source: Address, to: Address) {
-  match (senderAt(registry, source)) {
-    Server(process) => process.send(Outgoing.Send(data, Ip.format(ipOf(to)), portOf(to))),
-    Nobody => null,
-  };
-};
+// Closes FAST's copies of the relays, when there are any.
+let _release = fn(?fast: Fast) { if (let is Fast as own = fast) { release(own.relays); }; };
 
-// Whether a request is allowed, with the login it was checked with, or refused, with the reply.
-enum _Checked { Denied(reply: Bytes); Granted(login: ?Login); }
-
-/* Checks MESSAGE, from a client at IP, against AUTH when there is one, as the credentials STORED,
- * if
- * any, it began with allow. */
-let _checked = fn(auth: ?Auth, message: Message, ip: Bytes, ?stored: Credentials): _Checked {
-  if (let is Auth as checker = auth) {
-    match (authenticate(checker, message, ip, Date.now().time / 1000, stored)) {
-      Refused(reply) => _Checked.Denied(reply),
-      Allowed(credentials, integrity) => _Checked.Granted({ credentials, integrity }),
-    }
-  } else {
-    _Checked.Granted(null)
-  }
-};
-
-/* Answers each STUN request on its own, hands everything for an allocation to the allocation's
- * process, which answers through the session, and ignores everything else. A client's Allocate is
- * checked with its credentials, against AUTH when there is one, and as far as it can be on its
- * own, before its allocation is started; later requests are checked against the credentials it
- * was made with. STREAM is whether clients are reached over a stream. */
-let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Registry, stream: Bool, classic: Bool, ?dual: Dual): Service<Packet, SessionMessage> {
+/* Answers each STUN request of a stream or DTLS client on its own, hands everything for an
+ * allocation to the allocation's process, which answers through the session, and ignores
+ * everything else. A client's Allocate is checked with its credentials, against AUTH when there is
+ * one, and as far as it can be on its own, before its allocation is started; later requests are
+ * checked against the credentials it was made with. STREAM is whether clients are reached over a
+ * stream. Such a client's datagrams arrive with no TTL or TOS to carry. */
+let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Registry, stream: Bool): Service<Packet, SessionMessage> {
   {
-    frame: stream ? frameLength : whole, decode: _decoder(classic),
+    frame: stream ? frameLength : whole, decode: decoder(false),
     open: fn(peer: Peer, session: Process<SessionMessage>): Session<Packet, SessionMessage> {
-      let replies = binding(peer, identity, dual);
+      let replies = binding(peer, identity);
       let allocation: ?Process<Command> = null;
       let owner: ?Login = null;
-      // What the client's latest datagram arrived with.
-      let ttl = -1;
-      let tos = -1;
+      // How this session relays to its allocation's peers itself, when it may.
+      let fast: ?Fast = null;
+      let clientV6 = peer.ip.len() == 16;
       // The peer connection a ConnectionBind took, and the allocation and id it came from.
       let taken: ?Stream = null;
       let holder: ?Process<Command> = null;
@@ -115,7 +90,7 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
       let answer = fn(message: Message): Action {
         let login: ?Login = null;
 
-        match (_checked(auth, message, peer.ip, match (owner) { null => null, value => value.credentials })) {
+        match (checked(auth, message, peer.ip, owner)) {
           Denied(reply) => { return Action.Reply(reply); },
           Granted(granted) => login = granted,
         };
@@ -136,13 +111,29 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
         }
       };
 
+      /* Relays DATA for TARGET to its peer through ALLOCATION, the session's own, sending it from
+       * here when the table allows, and else through the allocation, which checks it again. */
+      let relay = fn(current: Process<Command>, target: Target, data: Bytes) {
+        if (let is Fast as own = fast) {
+          let step = plan(own.table, own.relays.addresses, clientV6, target, -1, -1, Process.now(), terms);
+
+          if (let Send(at, to, _, _, _) = step) {
+            if (direct(step)) {
+              try { own.relays.senders[at].sendTo(data, socketAddress(own.addresses, to)); } catch (_) { null };
+              return;
+            };
+          };
+        };
+        current.send(Command.Relay(target, data));
+      };
+
       /* A ConnectionBind: this connection takes the peer connection its id names, and so is joined
        * to it, which only a stream can be and only one with no allocation of its own. */
       let bind = fn(message: Message): Action {
         if (!stream || allocation != null) { return Action.Reply(refuse(message, 400, "Bad Request", identity, null)); };
         let login: ?Login = null;
 
-        match (_checked(auth, message, peer.ip, null)) {
+        match (checked(auth, message, peer.ip, null)) {
           Denied(reply) => { return Action.Reply(reply); },
           Granted(granted) => login = granted,
         };
@@ -150,7 +141,6 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
         let found = match (id) { null => Owner.Nobody, value => resolve(registry, value) };
 
         match (found) {
-          Nobody => Action.Reply(refuse(message, 400, "Bad Request", identity, login)),
           Allocation(process) => {
             let bound = Process.callWithin(process, 5000, fn(reply: Reply<Bound>): Command {
               Command.Bind(id as I32, usernameOf(login), session, reply)
@@ -167,28 +157,20 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
               _ => Action.Reply(refuse(message, 400, "Bad Request", identity, login)),
             }
           },
+          _ => Action.Reply(refuse(message, 400, "Bad Request", identity, login)),
         }
       };
       {
         packet: fn(packet: Packet): Action {
           let message = match (packet) {
             Channel(data) => {
-              if (let is Process<Command> as current = allocation) { current.send(Command.Relay(Target.Channel(data.channel), data.data, ttl, tos)); };
+              if (let is Process<Command> as current = allocation) { relay(current, Target.Channel(data.channel), data.data); };
               return Action.Continue;
             },
-            Classic(raw) => {
-              if (let is Bytes as data = classicReply(raw, replies)) { return Action.Reply(data); };
-              return Action.Continue;
-            },
+            Classic(_) => { return Action.Continue; },
             Stun(stun) => {
-              match (reply(stun, replies)) {
-                Reply(data) => { return Action.Reply(data); },
-                Via(data, source, to) => {
-                  _via(registry, data, source, to);
-                  return Action.Continue;
-                },
-                _ => null,
-              };
+              // With no RFC 5780 endpoints, a Binding is never answered from another one.
+              if (let Reply(data) = reply(stun, replies)) { return Action.Reply(data); };
               match (stun) { Message(value) => value, Malformed => { return Action.Continue; } }
             },
           };
@@ -196,13 +178,12 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
 
           if (class == Class.Indication && method == Method.Send) {
             if (let is Process<Command> as current = allocation) {
-              if (let is Command as command = sendOf(message, ttl, tos)) { current.send(command); };
+              if (let is Tuple<Target, Bytes> as send = sendOf(message)) { relay(current, send.0, send.1); };
             };
             return Action.Continue;
           };
           if (class == Class.Request && method == Method.ConnectionBind) { return bind(message); };
-          let served = match (method) { Allocate => true, Refresh => true, CreatePerm => true, ChannelBind => true, Connect => true, _ => false };
-          class == Class.Request && served ? answer(message) : Action.Continue
+          class == Class.Request && served(method) ? answer(message) : Action.Continue
         },
         message: fn(value: SessionMessage): Action {
           match (value) {
@@ -210,21 +191,29 @@ let _service = fn(terms: Terms, identity: Identity, auth: ?Auth, registry: Regis
             Ended => {
               allocation = null;
               owner = null;
+              _release(fast);
+              fast = null;
               Action.Continue
+            },
+            Opened(relays, table) => {
+              fast = { relays, table, addresses: new HashMap<Address, SocketAddress>() };
+              Action.Continue
+            },
+            Routes(table, reply) => {
+              if (let is Fast as own = fast) { own.table = table; };
+              Action.Reply(reply)
             },
           }
         },
         // The session's end, however it comes, ends its allocation, which frees what it holds.
         close: fn() {
+          _release(fast);
           if (let is Process<Command> as current = allocation) { current.stop(); };
           if (let is Process<Command> as origin = holder) { origin.send(Command.Released(connection)); };
         },
         // A session with an allocation lasts as long as the allocation, however quiet its peer.
         holds: fn(): Bool { allocation != null },
-        arrived: fn(arrival: Arrival) {
-          ttl = arrival.ttl;
-          tos = arrival.tos;
-        },
+        arrived: null,
         handover: fn(client: Stream, rest: Bytes) {
           if (let is Stream as peerStream = taken) { join(client, peerStream, rest); };
         },
@@ -283,27 +272,35 @@ let _ours = fn(listener: Listener, dual: Dual): Bool {
 export let checkDiscovery = fn(config: Config) { _dual(config); };
 
 /* SERVER, a plain UDP listener at HOST, as a Running, and as the sender for its endpoint when it
- * has
- * DUAL, which is what a reply that must come from it is given to. */
+ * has DUAL, which is what a reply that must come from it is given to. */
 let _serving = fn(server: Server<Outgoing>, dual: ?Dual, registry: Registry, host: Bytes): Running {
   if (dual != null) { serve(registry, toAddress(Ip.parse(host), server.listeningPort) as Address, server.process); };
   _running(server)
 };
 
-// Starts serving LISTENER; a secure one needs SECURE. Without AUTH no request needs credentials.
+/* Starts serving LISTENER; a secure one needs SECURE. Without AUTH no request needs credentials.
+ * A plain UDP listener is served by workers, and a stream or DTLS one by a process for each
+ * connection. */
 export let listen = fn(listener: Listener, config: Config, identity: Identity, auth: ?Auth, registry: Registry, secure: ?Secure): Running {
-  let stream = listener.transport == Transport.Tcp;
-  let found = _plainUdp(listener) ? _dual(config) : null;
-  let dual = found != null && _ours(listener, found as Dual) ? found : null;
-  let service = _service(termsOf(config), identity, auth, registry, stream, config.rfc3489Compat && _plainUdp(listener), dual);
+  let terms = termsOf(config);
   let (host, port) = (listener.host, listener.port);
 
+  if (_plainUdp(listener)) {
+    let found = _dual(config);
+    let dual = found != null && _ours(listener, found as Dual) ? found : null;
+    let context: Context = {
+      terms, identity, auth, registry, classic: config.rfc3489Compat, dual,
+      limit: config.rateLimit,
+    };
+    return _serving(serveWorkers(host, port, config.workers, context), dual, registry, host);
+  };
+  let service = _service(terms, identity, auth, registry, listener.transport == Transport.Tcp);
+  let limit = limitOf(config);
+
   match (listener.transport) {
-    Udp => listener.secure
-      ? _running(serveDtls(host, port, service, (secure as Secure).dtls), fn(value: Secure): DtlsConfig { value.dtls })
-      : _serving(serveUdp(host, port, service), dual, registry, host),
+    Udp => _running(serveDtls(host, port, service, (secure as Secure).dtls, 10000, 30000, limit), fn(value: Secure): DtlsConfig { value.dtls }),
     Tcp => listener.secure
-      ? _running(serveTcp(host, port, service, (secure as Secure).tls), fn(value: Secure): TlsConfig { value.tls })
-      : _running(serveTcp(host, port, service)),
+      ? _running(serveTcp(host, port, service, (secure as Secure).tls, 10000, limit), fn(value: Secure): TlsConfig { value.tls })
+      : _running(serveTcp(host, port, service, null, 10000, limit)),
   }
 };

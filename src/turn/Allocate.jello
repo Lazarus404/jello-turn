@@ -4,7 +4,7 @@ import std.crypto.Random as Random;
 import std.sys.Date as Date;
 import std.net.Ip as Ip;
 import std.net.Udp as Udp;
-import type { Socket } from std.net.Udp;
+import type { Address as SocketAddress, Socket } from std.net.Udp;
 import std.net.Tcp as Tcp;
 import type { Listener as TcpListener, Stream } from std.net.Tcp;
 import std.concurrent.Process as Process;
@@ -15,9 +15,10 @@ import type { Login } from turn.Auth;
 import type { Config, Endpoint, Listener } from turn.Config;
 import type { Peer } from quiver.Sockets;
 import type { Registry } from turn.Registry;
-import type { Owner } from turn.Registry;
+import { Owner } from turn.Registry;
 import { bind, claim, claimPort, free, reserve, take } from turn.Registry;
 import type { Command, SessionMessage } from turn.Session;
+import type { Table } from turn.Table;
 import type { Identity } from turn.Stun;
 import { ANY_V4, ANY_V6, failure, isAccessToken, nothing, toAddress, unknownTypes } from turn.Stun;
 import { Address, Attr, Class, DecodedAttr, encodeAttribute, encodeMessage, IntegrityKind, Message } from packet.Stun;
@@ -68,17 +69,18 @@ export typedef Held = {
 
 /* One allocation: the relays it owns, one for each address family it was given, until Refresh 0,
  * the lapse of its lifetime or the end of its process, and TOKEN, under which the registry keeps
- * their addresses and its place in its owner's quota. Permissions map a peer IP, and channels a
- * number, to when they lapse; peers mirror channels, mapping an address back to its channel;
- * hairpins map a peer at a relay's own IP to the allocation, if any, that owns it. CLIENT is the
- * client's IP, and STREAM whether it is reached over a stream, which pads ChannelData. A TCP
- * allocation has STREAMS in place of relays, holds the peer connections its listeners accepted by
- * connection id as HELD, has the sessions that took them as TAKEN and the peers it is connecting to
- * as DIALLING; OWNER is the username it was made for and PROCESS its own. HOPS and
- * TCLASS are the hop limit and traffic class last set on the relay that faces the other family
- * from the client, -1 before any. */
+ * their addresses and its place in its owner's quota; ADDRESSES are the relays' own, in order.
+ * TABLE holds its permissions and channels; hairpins map a peer at a relay's own IP to the
+ * allocation, if any, that owns it, and OUTWARD keeps the socket address of each peer it sends
+ * to. CLIENT is the client's IP, and STREAM whether it is reached over a stream, which pads
+ * ChannelData. A TCP allocation has STREAMS in place of relays, holds the peer connections its
+ * listeners accepted by connection id as HELD, has the sessions that took them as TAKEN and the
+ * peers it is connecting to as DIALLING; OWNER is the username it was made for and PROCESS its
+ * own. HOPS and TCLASS are the hop limit and traffic class last set on the relay that faces the
+ * other family from the client, -1 before any. */
 export typedef Allocation = {
   let relays: Array<Relay>;
+  let addresses: Array<Address>;
   let streams: Array<StreamRelay>;
   let allocateTid: Bytes;
   let allocateReply: Bytes;
@@ -93,10 +95,9 @@ export typedef Allocation = {
   let hops: I32;
   let tclass: I32;
   let lapses: I64;
-  let permissions: HashMap<Bytes, I64>;
-  let channels: HashMap<I32, Tuple<Address, I64>>;
-  let peers: HashMap<Address, I32>;
+  let table: Table;
   let hairpins: HashMap<Address, Owner>;
+  let outward: HashMap<Address, SocketAddress>;
   let owner: ?Bytes;
   let process: ?Process<Command>;
   let held: HashMap<I32, Held>;
@@ -437,7 +438,7 @@ let _opened = fn(port: Port, terms: Terms, registry: Registry, v6: Bool, adverti
  * left behind. A relay asked for with another that cannot be opened is left out and reported
  * with ADDRESS-ERROR-CODE. */
 export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, identity: Identity, registry: Registry,
-  token: Bytes, stream: Bool, ?login: Login, ?owner: Process<Command>): Tuple<Bytes, ?Allocation> {
+  token: Bytes, stream: Bool, ?login: Login, ?owner: Owner): Tuple<Bytes, ?Allocation> {
   if (!claim(registry, token, usernameOf(login))) { return (refuse(message, 486, "Allocation Quota Reached", identity, login), null); };
 
   let tid = message.header.tid;
@@ -489,8 +490,8 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
     return (match (plan.port) { Reserved(_) => refuse(message, 508, "Insufficient Capacity", identity, login), _ => _unavailable(message, terms, identity, login) }, null);
   };
 
-  if (let is Process<Command> as allocation = owner) {
-    for (relay in relays) { bind(registry, relay.address, allocation, token); }
+  if (let is Owner as named = owner) {
+    for (relay in relays) { bind(registry, relay.address, named, token); }
   };
   let lifetime = _bounded(_lifetime(_requested(message), terms), login);
   let attrs = relays.map(fn(relay: Relay): Attr { encodeAttribute(DecodedAttr.XorRelayedAddress(relay.address), tid) });
@@ -501,10 +502,10 @@ export let open = fn(message: Message, peer: Peer, plan: Plan, terms: Terms, ide
   for (error in errors) { attrs.push(error); }
   let response = succeed(message, attrs, identity, login);
   (response, {
-    relays, streams, allocateTid: tid, allocateReply: response, registry, token, terms, identity,
-    client: peer.ip, stream, dontFragment: plan.dontFragment, marked: plan.dontFragment, hops: -1, tclass: -1, lapses: after(lifetime), permissions: new HashMap<Bytes, I64>(),
-    channels: new HashMap<I32, Tuple<Address, I64>>(), peers: new HashMap<Address, I32>(),
-    hairpins: new HashMap<Address, Owner>(), owner: usernameOf(login), process: owner, held: new HashMap<I32, Held>(),
+    relays, addresses: relays.map(fn(relay: Relay): Address { relay.address }), streams, allocateTid: tid, allocateReply: response, registry, token, terms, identity,
+    client: peer.ip, stream, dontFragment: plan.dontFragment, marked: plan.dontFragment, hops: -1, tclass: -1, lapses: after(lifetime),
+    table: { permissions: new HashMap<Bytes, I64>(), channels: new HashMap<I32, Tuple<Address, I64>>(), peers: new HashMap<Address, I32>() },
+    hairpins: new HashMap<Address, Owner>(), outward: new HashMap<Address, SocketAddress>(), owner: usernameOf(login), process: match (owner) { Allocation(process) => process, _ => null }, held: new HashMap<I32, Held>(),
     taken: new HashMap<I32, Process<SessionMessage>>(), dialling: new HashMap<Address, Bool>(),
   })
 };

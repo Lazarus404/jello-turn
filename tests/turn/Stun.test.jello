@@ -27,7 +27,7 @@ import { start as startRegistry } from turn.Registry;
 let _ip = fn(text: Bytes): Bytes { Ip.parse(text) as Bytes };
 
 // A peer at HOST reaching the server at LOCAL.
-let _at = fn(host: Bytes, local: Bytes): Peer { { ip: _ip(host), port: 32853, localIp: _ip(local), localPort: 3478 } };
+let _at = fn(host: Bytes, local: Bytes): Peer { { ip: _ip(host), port: 32853, localIp: _ip(local), localPort: 3478, direct: null } };
 
 let peer = _at("192.0.2.1", "192.0.2.2");
 let header: Header = { method: Method.Binding, class: Class.Request, length: 0,
@@ -147,7 +147,7 @@ let dual: Dual = { ip: _ip("192.0.2.2"), port: 3478, otherIp: _ip("192.0.2.3"), 
 
 // The answer to the request with ATTRS, which reached the server at HOST on PORT.
 let _answer = fn(attrs: Array<Attr>, host: Bytes = "192.0.2.2", port: I32 = 3478): Answer {
-  let at: Peer = { ip: _ip("192.0.2.1"), port: 32853, localIp: _ip(host), localPort: port };
+  let at: Peer = { ip: _ip("192.0.2.1"), port: 32853, localIp: _ip(host), localPort: port, direct: null };
   reply(decodeMessage(encodeMessage(header, attrs, null) as Bytes), binding(at, identity, dual)) as Answer
 };
 
@@ -299,6 +299,27 @@ let testClassicLoopback = fn(t: Test) {
       server.stop();
     }
   }
+  null
+};
+
+// A rate limit answers a client's first requests and drops the rest.
+let testRateLimit = fn(t: Test) {
+  let wire = encodeMessage(header, [], null) as Bytes;
+  let config = parse("rate_limit: {window: 3600000, max: 1}\n");
+  let server = listen({ transport: Transport.Udp, secure: false, host: "127.0.0.1", port: 0 }, config, identity, null, startRegistry(0), null);
+
+  try {
+    let answered = 0;
+
+    for (_ in [1, 2, 3]) {
+      if (exchange(Transport.Udp, "127.0.0.1", server.port, wire, 300).0 != null) { answered++; };
+    }
+    T.equal(t, answered, 1);
+  } catch (e) {
+    server.stop();
+    throw e;
+  };
+  server.stop();
   null
 };
 

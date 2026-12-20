@@ -5,6 +5,11 @@ import type { Yaml } from std.core.Yaml;
 import { getEnv } from std.io.Env;
 import { readText } from std.io.File;
 import { parse as parseIp, parseV4, parseV6 } from std.net.Ip;
+import { os } from std.sys.Platform;
+
+load { proc_schedulers } from vm;
+
+let _schedulers: () -> I32 = proc_schedulers;
 
 export enum Transport { Udp; Tcp; }
 
@@ -69,9 +74,22 @@ export typedef Config = {
   let alternateServer: ?Endpoint;
   let other: ?Endpoint;
   let rfc3489Compat: Bool;
+  /* How many workers serve each plain UDP listener, each with a socket of its own; udp_readers is
+   * an older name for it. More than one spreads clients over processes on Linux, where the sockets
+   * share the port; BSD and macOS may give one socket all of them, so they default to one. */
+  let workers: I32;
 };
 
 let _MAX = 2147483647;
+
+/* How many workers serve each plain UDP listener when the config does not say: one for each scheduler
+ * where the system spreads clients over sockets sharing a port, which only Linux does, and else
+ * one. */
+export let defaultWorkers = fn(): I32 {
+  if (os() != "linux") { return 1; };
+  let schedulers = _schedulers();
+  schedulers < 64 ? schedulers : 64
+};
 
 // The value at KEY, or null when it is absent or a YAML null.
 let _get = fn(map: Yaml, key: Bytes): ?Yaml {
@@ -224,6 +242,7 @@ export let parse = fn(text: Bytes): Config {
     }),
     other: otherIp == "" ? null : { host: otherIp, port: otherPort },
     rfc3489Compat: _bool(root, "", "rfc3489_compat", false),
+    workers: _int(root, "", "workers", _int(root, "", "udp_readers", defaultWorkers(), 1, 64), 1, 64),
   };
 
   if (otherIp != "" && parseIp(otherIp) == null) { throw "Config: other_ip must be an IP address"; };

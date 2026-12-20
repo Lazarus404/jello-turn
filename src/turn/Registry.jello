@@ -7,12 +7,12 @@ import type { HashMap } from std.core.HashMap;
 import { HashMap } from std.core.HashMap;
 import type { Socket } from std.net.Udp;
 import type { Address } from packet.Stun;
-import type { Command } from turn.Session;
+import { Command, Shard } from turn.Session;
 import type { Outgoing } from quiver.Udp;
 
 enum Request {
   Claim(username: Bytes, token: Bytes, reply: Reply<Bool>);
-  Bind(relay: Address, allocation: Process<Command>, token: Bytes);
+  Bind(relay: Address, owner: Owner, token: Bytes);
   Free(token: Bytes);
   Find(relay: Address, reply: Reply<Owner>);
   Reserve(token: Bytes, socket: Socket, v6: Bool);
@@ -38,8 +38,18 @@ typedef Reservation = {
   let ends: I64;
 };
 
-// The allocation that owns a relay address, if any; a reply cannot be null.
-export enum Owner { Allocation(value: Process<Command>); Nobody; }
+/* What owns a relay address, if anything: an allocation's own process, or the worker that holds
+ * a plain UDP client's allocation; a reply cannot be null. */
+export enum Owner { Allocation(value: Process<Command>); Worker(value: Process<Shard>); Nobody; }
+
+// Hands DATA from SOURCE, one of this server's relays, to OWNER, as for its relay TO; whether it took it.
+export let handOver = fn(owner: Owner, to: Address, source: Address, data: Bytes): Bool {
+  match (owner) {
+    Allocation(process) => process.send(Command.Hairpin(source, data)),
+    Worker(process) => process.send(Shard.Hairpin(to, source, data)),
+    Nobody => false,
+  }
+};
 
 /* The server-wide state: allocations held by each username, and the allocation each relay address
  * belongs to, which traffic between two of this server's relays is handed to. Each allocation's
@@ -53,7 +63,7 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
   {
     process: Process.spawn<Request>(fn(inbox: Inbox<Request>) {
       let counts = new HashMap<Bytes, I32>();
-      let relays = new HashMap<Address, Tuple<Process<Command>, Bytes>>();
+      let relays = new HashMap<Address, Tuple<Owner, Bytes>>();
       let claims = new HashMap<Bytes, Bytes>();
       let bound = new HashMap<Bytes, Array<Address>>();
       let reserved = new HashMap<Bytes, Reservation>();
@@ -91,8 +101,8 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
             };
             reply.send(allowed);
           },
-          Bind(relay, allocation, token) => {
-            relays.set(relay, (allocation, token));
+          Bind(relay, owner, token) => {
+            relays.set(relay, (owner, token));
             let held = bound.get(token) ?? Array.new<Address>(0);
             held.push(relay);
             bound.set(token, held);
@@ -133,7 +143,7 @@ export let start = fn(quota: I32, hold: I32 = 30000): Registry {
             reply.send(match (links.get(id)) { null => Owner.Nobody, owner => Owner.Allocation(owner.0) });
           },
           Find(relay, reply) => {
-            reply.send(match (relays.get(relay)) { null => Owner.Nobody, owner => Owner.Allocation(owner.0) });
+            reply.send(match (relays.get(relay)) { null => Owner.Nobody, owner => owner.0 });
           },
           Reserve(token, socket, v6) => reserved.set(token, { socket, v6, ends: Process.now() + hold as I64 }),
           // A port in the other family is left held for a client that asks in its own.
@@ -160,17 +170,17 @@ export let claim = fn(registry: Registry, token: Bytes, ?username: Bytes): Bool 
   Process.call(registry.process, fn(reply: Reply<Bool>): Request { Request.Claim(username as Bytes, token, reply) })
 };
 
-/* Names ALLOCATION, started with TOKEN, as the owner of RELAY, and of others bound, until TOKEN
- * is freed. */
-export let bind = fn(registry: Registry, relay: Address, allocation: Process<Command>, token: Bytes) {
-  registry.process.send(Request.Bind(relay, allocation, token));
+/* Names OWNER, of the allocation started with TOKEN, as the owner of RELAY, and of others bound,
+ * until TOKEN is freed. */
+export let bind = fn(registry: Registry, relay: Address, owner: Owner, token: Bytes) {
+  registry.process.send(Request.Bind(relay, owner, token));
 };
 
 /* Frees whatever the allocation started with TOKEN claimed or bound, which it may do more than
  * once. */
 export let free = fn(registry: Registry, token: Bytes) { registry.process.send(Request.Free(token)); };
 
-// The allocation that owns RELAY, when it is one of this server's relay addresses.
+// What owns RELAY, when it is one of this server's relay addresses.
 export let find = fn(registry: Registry, relay: Address): Owner {
   Process.call(registry.process, fn(reply: Reply<Owner>): Request { Request.Find(relay, reply) })
 };
