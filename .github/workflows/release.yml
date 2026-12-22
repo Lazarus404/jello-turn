@@ -1,0 +1,139 @@
+# A tag <version>, such as 0.1.0, builds a release for each system and attaches the archives, with
+# their SHA256SUMS, to the GitHub release of that tag. The version must be jello.json's.
+# `jelloc --release` makes a release for the system it runs on, so each has a runner of its own.
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+env:
+  # The Jello release to build with, from Lazarus404/jello-lang's tag v<version>.
+  JELLO_VERSION: "0.2.3"
+
+jobs:
+  package:
+    name: ${{ matrix.target }}
+    strategy:
+      matrix:
+        include:
+          - { target: macos-arm64, runner: macos-15 }
+          - { target: macos-x64, runner: macos-15-intel }
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: windows-x64, runner: windows-2022 }
+          - { target: windows-arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      # Windows runners would check the sources out with CRLF line ends.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: jello-turn
+      - name: Check the tag
+        shell: bash
+        working-directory: jello-turn
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' jello.json)"
+          [ "$TAG" = "$version" ] || { echo "tag $TAG is not $version (jello.json)" >&2; exit 1; }
+      - name: Install Jello
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="jello-$JELLO_VERSION-$TARGET"
+          case "$TARGET" in
+            windows-*) archive="$name.zip" ;;
+            *) archive="$name.tar.gz" ;;
+          esac
+          url="https://github.com/Lazarus404/jello-lang/releases/download/v$JELLO_VERSION"
+          mkdir sdk
+          cd sdk
+          curl -fsSL --retry 2 -O "$url/$archive" -O "$url/SHA256SUMS"
+          # Git's bash on Windows is sure to have sha256sum, and macOS shasum.
+          if command -v sha256sum > /dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+          grep "  $archive\$" SHA256SUMS | "${sum[@]}" -c -
+          case "$TARGET" in
+            windows-*) unzip -q "$archive"; sdk="$(cygpath -m "$PWD/$name")" ;;
+            *) tar -xzf "$archive"; sdk="$PWD/$name" ;;
+          esac
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          echo "JELLO_STD_PATH=$sdk/std" >> "$GITHUB_ENV"
+
+      # The packages, neither of which has a released version yet, go into the package store at
+      # these commits, where deps.get finds them. While jello-packet is private, a
+      # JELLO_PACKET_TOKEN secret reads it, since this workflow's own token cannot.
+      - uses: actions/checkout@v4
+        with:
+          repository: Lazarus404/quiver
+          ref: 8da864a790c9d7eee1ff5dc57d331ffbe8e7d390
+          path: quiver
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Lazarus404/jello-packet
+          ref: aefd29b5555de861300ea5077d9070b7b15c05b6
+          path: jello-packet
+          token: ${{ secrets.JELLO_PACKET_TOKEN || github.token }}
+          persist-credentials: false
+
+      # Jello runs tar on Windows, and needs the system's, which reads and writes zip files, not
+      # the GNU tar of Git's bash. So these steps use the runner's default shell, PowerShell there,
+      # and are one command each, since PowerShell goes on after one that fails.
+      - run: jelloc deps.install quiver
+      - run: jelloc deps.install jello-packet
+      - run: jelloc deps.get
+        working-directory: jello-turn
+      - name: Test
+        if: ${{ !startsWith(matrix.target, 'windows-') }}
+        run: jelloc test
+        working-directory: jello-turn
+      - name: Release
+        run: jelloc --release --out dist
+        working-directory: jello-turn
+
+      # Without a config, the released program prints its usage and exits with status 2.
+      - name: Run the release
+        shell: bash
+        working-directory: jello-turn
+        env:
+          NAME: jello-turn-${{ github.ref_name }}-${{ matrix.target }}
+        run: |
+          status=0
+          "dist/$NAME/jello-turn" 2> usage.txt || status=$?
+          cat usage.txt
+          [ "$status" = 2 ] && grep -q '^usage: ' usage.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            jello-turn/dist/*.tar.gz
+            jello-turn/dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -- jello-turn-* > SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "jello-turn $TAG" --generate-notes jello-turn-* SHA256SUMS

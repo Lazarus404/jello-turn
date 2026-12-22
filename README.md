@@ -187,6 +187,17 @@ Each plain UDP listener is served by workers. A worker is one process with its o
 
 It follows the RFCs where xturn's quirks differ: a relay port is taken from the configured range, a user's credentials do not expire, and only a Refresh extends an allocation.
 
+## Releasing
+
+A tag that is the version in `jello.json`, such as `0.1.0`, makes a GitHub release with an archive for each of macOS, Linux and Windows, on arm64 and x64, and their `SHA256SUMS`. Each holds the server as a program that runs without Jello. After setting `version` in `jello.json` and pushing it:
+
+```bash
+git tag 0.1.0
+git push origin 0.1.0
+```
+
+`.github/workflows/release.yml` does it, and names what it builds with: `JELLO_VERSION`, a release of [jello-lang](https://github.com/Lazarus404/jello-lang), and the commits of quiver and jello-packet. While jello-packet is private, the repository needs a `JELLO_PACKET_TOKEN` secret, a token that can read it.
+
 ## Limits
 
 - **DTLS** is not available on Windows, where the sockets it needs cannot be bound; a secure UDP listener fails to start there.

@@ -1,0 +1,2 @@
+# GitHub does not know Jello; TypeScript is the closest language it can highlight it as.
+*.jello linguist-language=TypeScript linguist-detectable=false
